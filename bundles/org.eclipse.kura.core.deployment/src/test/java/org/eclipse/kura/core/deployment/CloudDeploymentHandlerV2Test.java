@@ -1324,6 +1324,9 @@ public class CloudDeploymentHandlerV2Test {
             }
         };
         this.handlers.add(handler);
+        SystemService system = mock(SystemService.class);
+        when(system.getProperties()).thenReturn(new Properties());
+        handler.setSystemService(system);
 
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
@@ -1381,6 +1384,9 @@ public class CloudDeploymentHandlerV2Test {
             }
         };
         this.handlers.add(handler);
+        SystemService system = mock(SystemService.class);
+        when(system.getProperties()).thenReturn(new Properties());
+        handler.setSystemService(system);
 
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 

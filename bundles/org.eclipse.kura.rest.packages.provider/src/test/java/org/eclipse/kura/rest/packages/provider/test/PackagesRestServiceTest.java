@@ -12,6 +12,18 @@
  *******************************************************************************/
 package org.eclipse.kura.rest.packages.provider.test;
 
+import org.eclipse.kura.internal.rest.provider.RestExceptionMapper;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.reset;
+import java.util.Properties;
+import java.util.HashMap;
+import java.util.Map;
+import java.io.ByteArrayInputStream;
+import org.eclipse.kura.internal.rest.deployment.agent.ConcurrentUploadLimiter;
+import org.eclipse.kura.internal.rest.deployment.agent.MultipartRequestBodySizeLimiter;
+import org.eclipse.kura.system.SystemService;
+import org.osgi.service.event.Event;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -64,6 +76,8 @@ class PackagesRestServiceTest {
     private HttpServer server;
     private ExecutorService executor;
     private HttpClient client;
+    private ConcurrentUploadLimiter concurrentLimiter;
+    private MultipartRequestBodySizeLimiter bodyLimiter;
     private URI endpoint;
     private String originalTempDirectory;
 
@@ -74,7 +88,12 @@ class PackagesRestServiceTest {
         DeploymentRestService service = new DeploymentRestService();
         service.setDeploymentAdmin(this.admin);
         service.setDeploymentAgentService(this.agent);
-        ResourceConfig config = new ResourceConfig().register(service).register(GsonSerializer.class)
+        this.concurrentLimiter = new ConcurrentUploadLimiter();
+        this.concurrentLimiter.setDeploymentAgentService(this.agent);
+        this.bodyLimiter = new MultipartRequestBodySizeLimiter();
+        setUploadLimit(null);
+        ResourceConfig config = new ResourceConfig().register(service).register(this.concurrentLimiter)
+                .register(this.bodyLimiter).register(RestExceptionMapper.class).register(GsonSerializer.class)
                 .register(MultiPartFeature.class);
         this.server = JdkHttpServerFactory.createHttpServer(URI.create("http://localhost:0/services/"), config, false);
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -164,7 +183,9 @@ class PackagesRestServiceTest {
         HttpResponse<String> response = upload();
         assertEquals(500, response.statusCode());
         assertEquals("Error installing deployment package: mock.dp", response.body());
-        assertUploadedFile();
+        ArgumentCaptor<String> captured = ArgumentCaptor.forClass(String.class);
+        verify(this.agent).installDeploymentPackageAsync(captured.capture());
+        assertFalse(Files.exists(Path.of(URI.create(captured.getValue()))));
     }
 
     @Test
@@ -236,4 +257,142 @@ class PackagesRestServiceTest {
         assertEquals(status, response.statusCode(), response::body);
         assertEquals(JsonParser.parseString(expected), JsonParser.parseString(response.body()));
     }
+
+    private void setUploadLimit(String value) {
+        Properties properties = new Properties();
+        if (value != null) properties.setProperty("file.transfer.size.max", value);
+        SystemService system = mock(SystemService.class);
+        when(system.getProperties()).thenReturn(properties);
+        this.bodyLimiter.setSystemService(system);
+    }
+
+    private byte[] multipart(String field, byte[] data) throws Exception {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        bytes.write(("--deployment-test-boundary\r\nContent-Disposition: form-data; name=\"" + field
+                + "\"; filename=\"mock.dp\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .getBytes(StandardCharsets.UTF_8));
+        bytes.write(data);
+        bytes.write("\r\n--deployment-test-boundary--\r\n".getBytes(StandardCharsets.UTF_8));
+        return bytes.toByteArray();
+    }
+
+    private HttpResponse<String> upload(String field, byte[] data, boolean chunked) throws Exception {
+        byte[] body = multipart(field, data);
+        HttpRequest.BodyPublisher publisher = chunked
+                ? HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(body))
+                : HttpRequest.BodyPublishers.ofByteArray(body);
+        return this.client.send(HttpRequest.newBuilder(URI.create(this.endpoint + "/_upload"))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "multipart/form-data; boundary=deployment-test-boundary")
+                .header("Accept", "application/json").POST(publisher).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String installedUrl() throws Exception {
+        ArgumentCaptor<String> url = ArgumentCaptor.forClass(String.class);
+        verify(this.agent).installDeploymentPackageAsync(url.capture());
+        return url.getValue();
+    }
+
+    private void installFinished(String url, boolean successful) {
+        Map<String, Object> properties = new HashMap<>();
+        properties.put(DeploymentAgentService.EVENT_PACKAGE_URL, url);
+        properties.put(DeploymentAgentService.EVENT_SUCCESSFUL, successful);
+        this.concurrentLimiter.handleEvent(new Event(DeploymentAgentService.EVENT_INSTALLED_TOPIC, properties));
+    }
+
+    @Test
+    void exactMultipartLimitIsAccepted() throws Exception {
+        byte[] data = new byte[100];
+        setUploadLimit(Integer.toString(multipart("file", data).length));
+        assertEquals(200, upload("file", data, false).statusCode());
+        assertEquals(100, Files.size(Path.of(URI.create(installedUrl()))));
+    }
+
+    @Test
+    void oneByteOverMultipartLimitIsRejectedWithoutInstallation() throws Exception {
+        byte[] data = new byte[100];
+        setUploadLimit(Integer.toString(multipart("file", data).length - 1));
+        assertEquals(413, upload("file", data, false).statusCode());
+        verify(this.agent, never()).installDeploymentPackageAsync(anyString());
+        try (var files = Files.list(this.directory)) { assertEquals(0, files.count()); }
+    }
+
+    @Test
+    void chunkedUploadCannotEvadeTheLimit() throws Exception {
+        setUploadLimit("4096");
+        assertEquals(413, upload("file", new byte[65536], true).statusCode());
+        verify(this.agent, never()).installDeploymentPackageAsync(anyString());
+        try (var files = Files.list(this.directory)) { assertEquals(0, files.count()); }
+    }
+
+    @Test
+    void negativeLimitAcceptsLargerBody() throws Exception {
+        setUploadLimit("-1");
+        assertEquals(200, upload("file", new byte[65536], true).statusCode());
+        assertEquals(65536, Files.size(Path.of(URI.create(installedUrl()))));
+    }
+
+    @Test
+    void zeroLimitRejectsTheUploadAndReleasesItsSlot() throws Exception {
+        setUploadLimit("0");
+        assertEquals(413, upload().statusCode());
+        setUploadLimit("4096");
+        assertEquals(200, upload().statusCode());
+        verify(this.agent).installDeploymentPackageAsync(anyString());
+    }
+
+    @Test
+    void missingFileReleasesItsSlot() throws Exception {
+        assertEquals(400, upload("other", UPLOAD, false).statusCode());
+        assertEquals(200, upload().statusCode());
+        verify(this.agent).installDeploymentPackageAsync(anyString());
+    }
+
+    @Test
+    void activeInstallationRejectsAnotherUpload() throws Exception {
+        assertEquals(200, upload().statusCode());
+        when(this.agent.isInstallingDeploymentPackage(anyString())).thenReturn(true);
+        assertEquals(429, upload().statusCode());
+        verify(this.agent).installDeploymentPackageAsync(anyString());
+    }
+
+    @Test
+    void matchingCompletionDeletesTheUploadAndReleasesItsSlot() throws Exception {
+        assertEquals(200, upload().statusCode());
+        String url = installedUrl();
+        when(this.agent.isInstallingDeploymentPackage(anyString())).thenReturn(true);
+        installFinished(url, false);
+        assertFalse(Files.exists(Path.of(URI.create(url))));
+        assertEquals(200, upload().statusCode());
+        verify(this.agent, times(2)).installDeploymentPackageAsync(anyString());
+    }
+
+    @Test
+    void unrelatedCompletionDoesNotReleaseTheSlot() throws Exception {
+        assertEquals(200, upload().statusCode());
+        String url = installedUrl();
+        when(this.agent.isInstallingDeploymentPackage(anyString())).thenReturn(true);
+        installFinished("file:/tmp/unrelated.dp", true);
+        assertEquals(429, upload().statusCode());
+        assertTrue(Files.exists(Path.of(URI.create(url))));
+    }
+
+    @Test
+    void lostCompletionIsReconciledWithActualAgentStatus() throws Exception {
+        assertEquals(200, upload().statusCode());
+        String first = installedUrl();
+        when(this.agent.isInstallingDeploymentPackage(anyString())).thenReturn(false);
+        assertEquals(200, upload().statusCode());
+        assertFalse(Files.exists(Path.of(URI.create(first))));
+        verify(this.agent, times(2)).installDeploymentPackageAsync(anyString());
+    }
+
+    @Test
+    void installationQueueFailureReleasesTheSlot() throws Exception {
+        doThrow(new RuntimeException("queue rejected")).when(this.agent).installDeploymentPackageAsync(anyString());
+        assertEquals(500, upload().statusCode());
+        reset(this.agent);
+        assertEquals(200, upload().statusCode());
+    }
+
 }

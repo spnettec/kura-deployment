@@ -14,6 +14,8 @@
  *******************************************************************************/
 package org.eclipse.kura.deployment.agent.impl;
 
+import java.util.concurrent.RejectedExecutionException;
+import org.apache.commons.io.input.BoundedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -30,6 +32,7 @@ import java.security.GeneralSecurityException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -97,6 +100,8 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     private static final String READ_TIMEOUT_PROPNAME = "dpa.read.timeout";
 
     private static final long THREAD_TERMINATION_TOUT = 1; // in seconds
+    static final String MAX_DOWNLOAD_SIZE_PROPNAME = "file.transfer.size.max";
+    static final long MAX_DOWNLOAD_SIZE_DEFAULT = 1_048_576 * 25L;
 
     private DeploymentAdmin deploymentAdmin;
     private EventAdmin eventAdmin;
@@ -116,6 +121,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     private int connTimeout;
     private int readTimeout;
+    private Long maxDownloadSizeBytes;
 
     private SslManagerService sslManagerService;
 
@@ -219,14 +225,22 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             this.instPackageUrls.add(url);
         }
 
-        this.executor.submit(() -> {
-            try {
-                logger.info("About to install package at URL {}", url);
-                execInstall(url);
-            } catch (final Exception e) {
-                logger.error("Unexpected exception installing {}", url, e);
+        try {
+            this.executor.submit(() -> {
+                try {
+                    logger.info("About to install package at URL {}", url);
+                    execInstall(url);
+                } catch (final Exception e) {
+                    logger.error("Unexpected exception installing {}", url, e);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            // Rejection guarantees that this task was not queued. Release its reservation.
+            synchronized (this.instPackageUrls) {
+                this.instPackageUrls.remove(url);
             }
-        });
+            throw rejected;
+        }
     }
 
     @Override
@@ -512,7 +526,8 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             throws DeploymentException, IOException, GeneralSecurityException, URISyntaxException {
         URL url = new URI(urlSpec).toURL();
         File dpFile = null;
-        if (!"file".equals(url.getProtocol())) {
+        final boolean download = !"file".equals(url.getProtocol());
+        if (download) {
             dpFile = getFileFromRemote(url);
         } else {
             dpFile = getFileFromFilesystem(url);
@@ -538,10 +553,9 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
             addPackageToConfFile(dp.getName(), "file:" + dpPersistentFilePath);
         } finally {
-            // The file from which we have installed the deployment package will be deleted
-            // unless it's a persistent deployment package file.
-            if (dpPersistentFile != null && dpPersistentFile.exists() && dpFile.exists()
-                    && !dpFile.getCanonicalPath().equals(dpPersistentFile.getCanonicalPath())) {
+            // Preserve local source files on failure; remove temporary remote downloads.
+            if (download && dpFile.exists() && (dpPersistentFile == null
+                    || !Objects.equals(dpPersistentFile.getCanonicalPath(), dpFile.getCanonicalPath()))) {
                 Files.delete(dpFile.toPath());
                 logger.debug("Deleted file: {}", dpFile.getName());
             }
@@ -551,9 +565,6 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     }
 
     private File getFileFromRemote(URL url) throws GeneralSecurityException, IOException, URISyntaxException {
-
-        File dpFile = File.createTempFile("dpa", null);
-        dpFile.deleteOnExit();
 
         HttpURLConnection.setFollowRedirects(false);
 
@@ -577,11 +588,38 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             }
         }
 
-        try (InputStream is = urlConnection.getInputStream();) {
-            FileUtils.copyInputStreamToFile(is, dpFile);
-            return dpFile;
+        final long maxBytes = getFileDownloadSizeMaxBytes();
+        if (maxBytes >= 0 && urlConnection.getContentLengthLong() > maxBytes) {
+            ((HttpURLConnection) urlConnection).disconnect();
+            throw downloadSizeExceeded(maxBytes);
         }
+        File dpFile = createDownloadFile();
+        boolean downloaded = false;
+        try {
+            try (InputStream is = BoundedInputStream.builder()
+                    .setInputStream(urlConnection.getInputStream())
+                    .setMaxCount(maxBytes > 0 && maxBytes < Long.MAX_VALUE ? maxBytes + 1 : maxBytes)
+                    .setOnMaxCount((max, count) -> { throw downloadSizeExceeded(maxBytes); })
+                    .get()) {
+                FileUtils.copyInputStreamToFile(is, dpFile);
+            }
+            downloaded = true;
+            return dpFile;
+        } finally {
+            if (!downloaded) {
+                FileUtils.deleteQuietly(dpFile);
+            }
+        }
+    }
 
+    protected File createDownloadFile() throws IOException {
+        File file = File.createTempFile("dpa", null);
+        file.deleteOnExit();
+        return file;
+    }
+
+    private static IOException downloadSizeExceeded(long maxBytes) {
+        return new IOException("Download size exceeds maximum limit of " + maxBytes + " bytes");
     }
 
     private File getFileFromFilesystem(URL url) {
@@ -618,5 +656,23 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         } catch (IOException e) {
             logger.error("Error writing package configuration file", e);
         }
+    }
+
+    private long getFileDownloadSizeMaxBytes() {
+        if (this.maxDownloadSizeBytes != null) {
+            return maxDownloadSizeBytes.longValue();
+        }
+        this.maxDownloadSizeBytes = MAX_DOWNLOAD_SIZE_DEFAULT;
+
+        try {
+            this.maxDownloadSizeBytes = Long.parseLong(this.systemService
+                    .getProperties()
+                    .getProperty(MAX_DOWNLOAD_SIZE_PROPNAME, this.maxDownloadSizeBytes.toString()));
+        } catch (final NumberFormatException e) {
+            logger.warn(
+                    "Error parsing {}, using default of {}", MAX_DOWNLOAD_SIZE_PROPNAME, MAX_DOWNLOAD_SIZE_DEFAULT, e);
+        }
+
+        return this.maxDownloadSizeBytes;
     }
 }

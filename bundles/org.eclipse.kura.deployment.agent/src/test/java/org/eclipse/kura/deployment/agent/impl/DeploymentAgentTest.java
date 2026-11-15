@@ -13,6 +13,8 @@
  ******************************************************************************/
 package org.eclipse.kura.deployment.agent.impl;
 
+import java.util.concurrent.RejectedExecutionException;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -742,6 +744,20 @@ public class DeploymentAgentTest {
     private <E extends Exception> void thenExceptionOccurred(Class<E> expectedException) {
         assertNotNull(this.occurredException);
         assertEquals(expectedException.getName(), this.occurredException.getClass().getName());
+    }
+
+
+    @Test
+    void rejectedQueueDoesNotRetainAnInstallationReservation() throws Exception {
+        DeploymentAgent agent = new DeploymentAgent();
+        ExecutorService rejectedExecutor = mock(ExecutorService.class);
+        RejectedExecutionException rejection = new RejectedExecutionException("queue stopped");
+        when(rejectedExecutor.submit(any(Runnable.class))).thenThrow(rejection);
+        TestUtil.setFieldValue(agent, "executor", rejectedExecutor);
+        String url = "file:/queue-rejection-fixture.dp";
+        assertSame(rejection, assertThrows(RejectedExecutionException.class,
+                () -> agent.installDeploymentPackageAsync(url)));
+        assertFalse(agent.isInstallingDeploymentPackage(url));
     }
 
 }

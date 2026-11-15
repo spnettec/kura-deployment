@@ -124,7 +124,7 @@ class DownloadImplITTest {
     }
 
     private void assertRejectedHostname() throws Throwable {
-        assertEquals(0, Files.size(downloadPath()));
+        assertFalse(Files.exists(downloadPath()));
         List<KuraNotifyPayload> notifications = notifications();
         assertTrue(notifications.stream().anyMatch(n -> isStatus(n, DownloadStatus.FAILED)
                 && n.getErrorMessage() != null && n.getErrorMessage().contains("localhost")),
