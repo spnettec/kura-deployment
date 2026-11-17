@@ -9,6 +9,8 @@
 # SPDX-License-Identifier: EPL-2.0
 #
 
+set -o pipefail
+
 case "$1" in
     configure)
         STATUS=install
@@ -34,7 +36,10 @@ echo "Installing Kura Deployment addon..."
 export TIMESTAMP=$(date +%Y%m%d%H%M)
 export LOG=/var/log/kura_deployment_install_${TIMESTAMP}.log
 
-bash /opt/eclipse/kura/.data/kura_deployment_install.sh ${STATUS} /opt/eclipse kura 2>&1 | tee -a $LOG | systemd-cat -t Kura
+if ! bash /opt/eclipse/kura/libexec/addons/deployment/kura_deployment_install.sh "${STATUS}" /opt/eclipse kura 2>&1 | tee -a "$LOG" | systemd-cat -t Kura; then
+    echo "Kura deployment addon installation failed."
+    exit 1
+fi
 
 if test -f /tmp/install_error; then
     echo "Kura Deployment addon installation failed."

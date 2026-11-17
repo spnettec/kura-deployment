@@ -207,9 +207,9 @@
                                     <mapper>
                                         <type>perm</type>
                                         <prefix>/opt/eclipse/kura/siblings/deployment/4s</prefix>
-                                        <user>kurad</user>
-                                        <group>kurad</group>
-                                        <filemode>600</filemode>
+                                        <user>root</user>
+                                        <group>root</group>
+                                        <filemode>644</filemode>
                                     </mapper>
                                 </data>
                                 <data>
@@ -218,9 +218,9 @@
                                     <mapper>
                                         <type>perm</type>
                                         <prefix>/opt/eclipse/kura/siblings/deployment/5s</prefix>
-                                        <user>kurad</user>
-                                        <group>kurad</group>
-                                        <filemode>600</filemode>
+                                        <user>root</user>
+                                        <group>root</group>
+                                        <filemode>644</filemode>
                                     </mapper>
                                 </data>
                                 <data>
@@ -229,9 +229,9 @@
                                     <mapper>
                                         <type>perm</type>
                                         <prefix>/opt/eclipse/kura/siblings/deployment/5s</prefix>
-                                        <user>kurad</user>
-                                        <group>kurad</group>
-                                        <filemode>600</filemode>
+                                        <user>root</user>
+                                        <group>root</group>
+                                        <filemode>644</filemode>
                                     </mapper>
                                 </data>
                                 <data>
@@ -240,20 +240,31 @@
                                     <mapper>
                                         <type>perm</type>
                                         <prefix>/opt/eclipse/kura/siblings/deployment/4s</prefix>
-                                        <user>kurad</user>
-                                        <group>kurad</group>
-                                        <filemode>600</filemode>
+                                        <user>root</user>
+                                        <group>root</group>
+                                        <filemode>644</filemode>
                                     </mapper>
                                 </data>
-                                <!-- .data scripts for postinst/postrm -->
+                                <!-- Root-owned installer code; runtime .data is preserved -->
                                 <data>
                                     <src>${project.basedir}/src/main/resources/scripts/kura_deployment_install.sh</src>
                                     <type>file</type>
                                     <mapper>
                                         <type>perm</type>
-                                        <prefix>/opt/eclipse/kura/.data</prefix>
-                                        <user>kurad</user>
-                                        <group>kurad</group>
+                                        <prefix>/opt/eclipse/kura/libexec/addons/deployment</prefix>
+                                        <user>root</user>
+                                        <group>root</group>
+                                        <filemode>755</filemode>
+                                    </mapper>
+                                </data>
+                                <data>
+                                    <src>${project.basedir}/src/main/resources/scripts/sibling_registry.sh</src>
+                                    <type>file</type>
+                                    <mapper>
+                                        <type>perm</type>
+                                        <prefix>/opt/eclipse/kura/libexec/addons/deployment</prefix>
+                                        <user>root</user>
+                                        <group>root</group>
                                         <filemode>755</filemode>
                                     </mapper>
                                 </data>
@@ -262,9 +273,9 @@
                                     <type>file</type>
                                     <mapper>
                                         <type>perm</type>
-                                        <prefix>/opt/eclipse/kura/.data</prefix>
-                                        <user>kurad</user>
-                                        <group>kurad</group>
+                                        <prefix>/opt/eclipse/kura/libexec/addons/deployment</prefix>
+                                        <user>root</user>
+                                        <group>root</group>
                                         <filemode>755</filemode>
                                     </mapper>
                                 </data>
