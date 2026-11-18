@@ -58,6 +58,7 @@ import org.eclipse.kura.marshalling.Marshaller;
 import org.eclipse.kura.message.KuraPayload;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.eclipse.kura.ssl.SslManagerService;
+import org.eclipse.kura.system.SystemAdminService;
 import org.eclipse.kura.system.SystemService;
 import org.eclipse.kura.util.service.ServiceUtil;
 import org.osgi.framework.Bundle;
@@ -144,6 +145,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
     private SslManagerService sslManagerService;
     private DeploymentAdmin deploymentAdmin;
     private SystemService systemService;
+    private volatile SystemAdminService systemAdminService;
     private DeploymentHookManager deploymentHookManager;
     private CommandExecutorService executorService;
 
@@ -244,6 +246,33 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
     public void unsetExecutorService(CommandExecutorService executorService) {
         this.executorService = null;
+    }
+
+    public void setSystemAdminService(SystemAdminService service) {
+        this.systemAdminService = service;
+    }
+
+    public void unsetSystemAdminService(SystemAdminService service) {
+        if (this.systemAdminService == service) {
+            this.systemAdminService = null;
+        }
+    }
+
+    public void rebootAfterDeployment(int delayMillis) {
+        try {
+            Thread.sleep(delayMillis);
+            SystemAdminService service = this.systemAdminService;
+            if (service != null) {
+                service.reboot();
+            } else {
+                logger.warn("System administration service unavailable for requested reboot");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.info("Interrupted before submitting the deployment reboot request");
+        } catch (RuntimeException e) {
+            logger.error("Error submitting the deployment reboot request", e);
+        }
     }
 
     // ----------------------------------------------------------------
@@ -444,7 +473,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
     }
 
     protected UninstallImpl createUninstallImpl() {
-        return new UninstallImpl(this, this.deploymentAdmin, this.executorService, this.installImplementation);
+        return new UninstallImpl(this, this.deploymentAdmin, this.installImplementation);
     }
 
     protected File getDpDownloadFile(final DeploymentPackageInstallOptions options) throws IOException {

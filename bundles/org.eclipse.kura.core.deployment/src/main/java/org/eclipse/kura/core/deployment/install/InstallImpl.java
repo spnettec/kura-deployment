@@ -26,7 +26,6 @@ import java.nio.file.Paths;
 import java.util.Date;
 import java.util.List;
 import java.util.Properties;
-import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -136,17 +135,13 @@ public class InstallImpl {
             installDeploymentPackageInternal(dpFile);
             installCompleteAsync(options, dpFile.getName());
             logger.info("Install completed!");
-
-            if (options.isReboot()) {
-                Thread.sleep(options.getRebootDelay());
-                Consumer<CommandStatus> commandCallback = status -> {
-                    // Do nothing...
-                };
-                this.executorService.execute(new Command(new String[] { "reboot" }), commandCallback);
-            }
         } catch (Exception e) {
             logger.info("Install failed!");
             installFailedAsync(options, dpFile.getName(), e);
+            return;
+        }
+        if (options.isReboot()) {
+            this.callback.rebootAfterDeployment(options.getRebootDelay());
         }
     }
 

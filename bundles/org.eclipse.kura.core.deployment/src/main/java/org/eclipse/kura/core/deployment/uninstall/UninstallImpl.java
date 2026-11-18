@@ -15,15 +15,11 @@ package org.eclipse.kura.core.deployment.uninstall;
 import java.io.File;
 import java.net.URL;
 import java.util.Date;
-import java.util.function.Consumer;
 
 import org.eclipse.kura.KuraException;
 import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.UninstallStatus;
 import org.eclipse.kura.core.deployment.install.InstallImpl;
-import org.eclipse.kura.executor.Command;
-import org.eclipse.kura.executor.CommandExecutorService;
-import org.eclipse.kura.executor.CommandStatus;
 import org.osgi.service.deploymentadmin.DeploymentAdmin;
 import org.osgi.service.deploymentadmin.DeploymentPackage;
 import org.slf4j.Logger;
@@ -37,14 +33,12 @@ public class UninstallImpl {
 
     private final CloudDeploymentHandlerV2 callback;
     private final DeploymentAdmin deploymentAdmin;
-    private final CommandExecutorService executorService;
     private final InstallImpl installImplementation;
 
     public UninstallImpl(CloudDeploymentHandlerV2 callback, DeploymentAdmin deploymentAdmin,
-            CommandExecutorService executorService, InstallImpl installImplementation) {
+            InstallImpl installImplementation) {
         this.callback = callback;
         this.deploymentAdmin = deploymentAdmin;
-        this.executorService = executorService;
         this.installImplementation = installImplementation;
     }
 
@@ -88,30 +82,12 @@ public class UninstallImpl {
                 }
                 uninstallCompleteAsync(options, name);
 
-                // Reboot?
-                deviceReboot(options);
+                if (options.isReboot()) {
+                    this.callback.rebootAfterDeployment(options.getRebootDelay());
+                }
             }
         } catch (Exception e) {
             throw KuraException.internalError(e);
-        }
-    }
-
-    private void deviceReboot(DeploymentPackageUninstallOptions options) {
-        if (options.isReboot()) {
-            try {
-                logger.info("Reboot requested...");
-                int delay = options.getRebootDelay();
-                logger.info("Sleeping for {} ms.", delay);
-                Thread.sleep(delay);
-                logger.info("Rebooting...");
-                Consumer<CommandStatus> commandCallback = status -> {
-                    // Do nothing...
-                };
-                this.executorService.execute(new Command(new String[] { "reboot" }), commandCallback);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                logger.error("Failed to reboot system", e);
-            }
         }
     }
 

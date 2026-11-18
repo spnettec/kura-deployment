@@ -115,6 +115,8 @@ public class InstallImplTest {
         DeploymentPackageInstallOptions options = new DeploymentPackageInstallOptions("dpname", "7.3.57");
         options.setClientId(clientId);
         options.setJobId(jobid);
+        options.setReboot(true);
+        options.setRebootDelay(250);
 
         String dpFineName = this.tempDir.resolve("dp.dp").toString();
         File dpFile = new File(dpFineName);
@@ -143,6 +145,7 @@ public class InstallImplTest {
 
         verify(callbackMock, times(1)).publishMessage(eq(options), Mockito.any(),
                 eq(InstallImpl.RESOURCE_INSTALL));
+        verify(callbackMock).rebootAfterDeployment(250);
     }
 
     @Test

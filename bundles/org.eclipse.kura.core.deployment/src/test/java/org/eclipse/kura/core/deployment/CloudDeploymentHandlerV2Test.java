@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -67,6 +68,7 @@ import org.eclipse.kura.deployment.hook.RequestContext;
 import org.eclipse.kura.message.KuraRequestPayload;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.eclipse.kura.ssl.SslManagerService;
+import org.eclipse.kura.system.SystemAdminService;
 import org.eclipse.kura.system.SystemService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -86,6 +88,32 @@ import org.osgi.service.deploymentadmin.DeploymentAdmin;
 import org.osgi.service.deploymentadmin.DeploymentPackage;
 
 public class CloudDeploymentHandlerV2Test {
+
+    @Test
+    void delayedRebootUsesSystemAdministrationWithoutUsingTheExecutor() {
+        var handler = new CloudDeploymentHandlerV2();
+        SystemAdminService reboot = mock(SystemAdminService.class);
+        handler.setSystemAdminService(reboot);
+
+        handler.rebootAfterDeployment(0);
+
+        verify(reboot).reboot();
+    }
+
+    @Test
+    void interruptedDelayDoesNotSubmitAnyReboot() {
+        var handler = new CloudDeploymentHandlerV2();
+        SystemAdminService reboot = mock(SystemAdminService.class);
+        handler.setSystemAdminService(reboot);
+        Thread.currentThread().interrupt();
+        try {
+            handler.rebootAfterDeployment(0);
+            assertTrue(Thread.currentThread().isInterrupted());
+            verifyNoInteractions(reboot);
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @TempDir
     Path directory;
