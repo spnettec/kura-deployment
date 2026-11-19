@@ -135,7 +135,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
     private static final String APP_ID_KEY = "appId";
 
-    private static String pendingPackageUrl = null;
+    private static volatile String pendingPackageUrl = null;
     private static DownloadImpl downloadImplementation;
     private static UninstallImpl uninstallImplementation;
     private InstallImpl installImplementation;
@@ -537,10 +537,8 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             logger.info("Malformed download request!");
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
-        this.downloadOptions = options;
-
         try {
-            checkHook(this.downloadOptions);
+            checkHook(options);
         } catch (Exception ex) {
             logger.warn(ex.getMessage());
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
@@ -559,6 +557,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             return response;
         }
 
+        this.downloadOptions = options;
         downloadImplementation = createDownloadImpl(options);
 
         boolean alreadyDownloaded = false;

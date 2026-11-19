@@ -386,6 +386,24 @@ public class DownloadImplTest {
     }
 
     @Test
+    void pendingStatusWaitsForPublicationAfterTransportCompletes() {
+        var options = stagingOptions();
+        var response = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
+        DownloadImpl.downloadInProgressSyncMessage(response, null, options);
+        assertEquals(0, response.getMetric(KuraNotifyPayload.METRIC_TRANSFER_PROGRESS));
+        assertEquals(DownloadStatus.IN_PROGRESS.getStatusString(),
+                response.getMetric(KuraNotifyPayload.METRIC_TRANSFER_STATUS));
+
+        DownloadCountingOutputStream transport = mock(DownloadCountingOutputStream.class);
+        when(transport.getDownloadTransferStatus()).thenReturn(DownloadStatus.COMPLETED);
+        when(transport.getDownloadTransferProgressPercentage()).thenReturn(100L);
+        DownloadImpl.downloadInProgressSyncMessage(response, transport, options);
+        assertEquals(100, response.getMetric(KuraNotifyPayload.METRIC_TRANSFER_PROGRESS));
+        assertEquals(DownloadStatus.IN_PROGRESS.getStatusString(),
+                response.getMetric(KuraNotifyPayload.METRIC_TRANSFER_STATUS));
+    }
+
+    @Test
     public void testAlreadyDownloadedAsync() throws Throwable {
         String deployUri = "uri";
         String dpName = "name";

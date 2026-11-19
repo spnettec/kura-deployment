@@ -52,7 +52,7 @@ public class DownloadImpl implements ProgressListener {
     private final CloudDeploymentHandlerV2 callback;
     private final DeploymentPackageDownloadOptions options;
     private final List<ProgressEvent> completedTransfers = new ArrayList<>();
-    private DownloadCountingOutputStream downloadHelper;
+    private volatile DownloadCountingOutputStream downloadHelper;
     private SslManagerService sslManagerService;
     private boolean alreadyDownloadedFlag;
     private String verificationDirectory;
@@ -273,11 +273,20 @@ public class DownloadImpl implements ProgressListener {
     public static void downloadInProgressSyncMessage(KuraResponsePayload respPayload,
             DownloadCountingOutputStream downloadHelper, DeploymentPackageDownloadOptions downloadOptions) {
         respPayload.setTimestamp(new Date());
-        respPayload.addMetric(KuraNotifyPayload.METRIC_TRANSFER_SIZE, downloadHelper.getTotalBytes().intValue());
-        respPayload.addMetric(KuraNotifyPayload.METRIC_TRANSFER_PROGRESS,
-                downloadHelper.getDownloadTransferProgressPercentage().intValue());
-        respPayload.addMetric(KuraNotifyPayload.METRIC_TRANSFER_STATUS,
-                downloadHelper.getDownloadTransferStatus().getStatusString());
+        int size = 0;
+        int progress = 0;
+        DownloadStatus status = DownloadStatus.IN_PROGRESS;
+        if (downloadHelper != null) {
+            size = downloadHelper.getTotalBytes().intValue();
+            progress = downloadHelper.getDownloadTransferProgressPercentage().intValue();
+            DownloadStatus transport = downloadHelper.getDownloadTransferStatus();
+            if (transport != DownloadStatus.COMPLETED) {
+                status = transport;
+            }
+        }
+        respPayload.addMetric(KuraNotifyPayload.METRIC_TRANSFER_SIZE, size);
+        respPayload.addMetric(KuraNotifyPayload.METRIC_TRANSFER_PROGRESS, progress);
+        respPayload.addMetric(KuraNotifyPayload.METRIC_TRANSFER_STATUS, status.getStatusString());
         respPayload.addMetric(KuraNotifyPayload.METRIC_JOB_ID, downloadOptions.getJobId());
     }
 
