@@ -6,6 +6,7 @@
 package org.eclipse.kura.core.deployment.download;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
+import static java.nio.file.StandardOpenOption.CREATE;
 import static java.nio.file.StandardOpenOption.CREATE_NEW;
 import static java.nio.file.StandardOpenOption.WRITE;
 
@@ -41,6 +42,7 @@ public final class SystemUpdateExecution {
     private static final String VERIFIER = "verify.sh";
     private static final Set<PosixFilePermission> PRIVATE = PosixFilePermissions.fromString("rw-------");
     private static final Set<PosixFilePermission> APPROVAL = PosixFilePermissions.fromString("r--r--r--");
+    private static final Set<PosixFilePermission> DIRECTORY = PosixFilePermissions.fromString("rwxr-xr-x");
 
     private final Path directory;
     private final Path permit;
@@ -62,7 +64,13 @@ public final class SystemUpdateExecution {
         requireTrusted(SETPRIV, false, true);
         Properties expected = binding(id, job, script, updateHash, verifierHash);
         Path permit = PERMITS.resolve(job);
-        Path manifest = permit.resolve("authority");
+        requireBinding(permit.resolve("authority"), expected);
+        requireDigest(permit.resolve(UPDATE), updateHash, true);
+        requireDigest(permit.resolve(VERIFIER), verifierHash, true);
+        return new SystemUpdateExecution(directory, permit, id, job);
+    }
+
+    private static void requireBinding(Path manifest, Properties expected) throws IOException {
         requireTrusted(manifest, false, false);
         Properties actual = new Properties();
         try (var input = Files.newInputStream(manifest, NOFOLLOW_LINKS)) {
@@ -77,9 +85,6 @@ public final class SystemUpdateExecution {
         if (!expected.equals(actual)) {
             throw new IOException("SystemUpdate execution authority differs from the original Root, receipt or files");
         }
-        requireDigest(permit.resolve(UPDATE), updateHash, true);
-        requireDigest(permit.resolve(VERIFIER), verifierHash, true);
-        return new SystemUpdateExecution(directory, permit, id, job);
     }
 
     public long jobId() {
@@ -215,28 +220,49 @@ public final class SystemUpdateExecution {
         if (Files.notExists(directory, NOFOLLOW_LINKS)) {
             requireTrusted(directory.getParent(), true, false);
             try {
-                Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(
-                        PosixFilePermissions.fromString("rwxr-xr-x")));
+                Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(DIRECTORY));
             } catch (FileAlreadyExistsException e) {
                 // Another local administrator may have created the common parent.
             }
-            SystemUpdatePublication.syncDirectory(directory.getParent());
         }
         requireTrusted(directory, true, false);
+        if (!Files.getPosixFilePermissions(directory, NOFOLLOW_LINKS).equals(DIRECTORY)) {
+            try (var entries = Files.list(directory)) {
+                if (entries.findAny().isPresent()) {
+                    throw new IOException("SystemUpdate approval directory is inaccessible to the reviewed script");
+                }
+            }
+            Files.setPosixFilePermissions(directory, DIRECTORY);
+            SystemUpdatePublication.syncDirectory(directory);
+        }
+        SystemUpdatePublication.syncDirectory(directory.getParent());
     }
 
-    private static void copyExecutable(Path source, Path target) throws IOException {
-        Files.copy(source, target, NOFOLLOW_LINKS);
-        Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("r-xr-xr-x"));
-        try (FileChannel channel = FileChannel.open(target, WRITE, NOFOLLOW_LINKS)) {
-            channel.force(true);
+    private static void publishExecutable(Path source, Path target, String digest) throws IOException {
+        if (Files.notExists(target, NOFOLLOW_LINKS)) {
+            requireDigest(source, digest, false);
+            Path temporary = Files.createTempFile(target.getParent(), ".approved-", ".pending");
+            try {
+                Files.copy(source, temporary, StandardCopyOption.REPLACE_EXISTING, NOFOLLOW_LINKS);
+                try (FileChannel channel = FileChannel.open(temporary, WRITE, NOFOLLOW_LINKS)) {
+                    Files.setPosixFilePermissions(temporary, PosixFilePermissions.fromString("r-xr-xr-x"));
+                    channel.force(true);
+                }
+                requireDigest(temporary, digest, true);
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE);
+                SystemUpdatePublication.syncDirectory(target.getParent());
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
         }
+        requireDigest(target, digest, true);
     }
 
     private static void writeNew(Path destination, byte[] bytes, Set<PosixFilePermission> permissions)
             throws IOException {
         try (FileChannel channel = FileChannel.open(destination, Set.of(CREATE_NEW, WRITE, NOFOLLOW_LINKS),
                 PosixFilePermissions.asFileAttribute(permissions))) {
+            Files.setPosixFilePermissions(destination, permissions);
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
             while (buffer.hasRemaining()) {
                 channel.write(buffer);
@@ -245,31 +271,65 @@ public final class SystemUpdateExecution {
         }
     }
 
-    private static void issue(String id, String job, Path script, Path update, String updateHash, Path verifier,
+    private static String issue(String id, String job, Path script, Path update, String updateHash, Path verifier,
             String verifierHash) throws IOException {
         Properties approved = binding(id, job, script, updateHash, verifierHash);
-        requireDigest(update, updateHash, false);
-        requireDigest(verifier, verifierHash, false);
         createTrustedDirectory(PERMITS);
         Path permit = PERMITS.resolve(job);
-        // The job directory reserves this original ID. An incomplete issuance stays held for local inspection.
-        Files.createDirectory(permit, PosixFilePermissions.asFileAttribute(
-                PosixFilePermissions.fromString("rwxr-xr-x")));
-        SystemUpdatePublication.syncDirectory(PERMITS);
-        copyExecutable(update, permit.resolve(UPDATE));
-        copyExecutable(verifier, permit.resolve(VERIFIER));
-        requireDigest(permit.resolve(UPDATE), updateHash, true);
-        requireDigest(permit.resolve(VERIFIER), verifierHash, true);
+        createTrustedDirectory(permit);
+        Path authority = permit.resolve("authority");
+        if (checkIssued(authority, approved)) {
+            return "ALREADY_APPROVED";
+        }
+        Path lock = permit.resolve(".issuance.lock");
+        try (var channel = FileChannel.open(lock, Set.of(CREATE, WRITE, NOFOLLOW_LINKS),
+                PosixFilePermissions.asFileAttribute(PRIVATE)); var held = channel.lock()) {
+            requireTrusted(lock, false, false);
+            if (checkIssued(authority, approved)) {
+                return "ALREADY_APPROVED";
+            }
+            Path intent = permit.resolve(".intent");
+            boolean resumed = !Files.notExists(intent, NOFOLLOW_LINKS);
+            if (resumed) {
+                requireBinding(intent, approved);
+            } else {
+                requireDigest(update, updateHash, false);
+                requireDigest(verifier, verifierHash, false);
+                publishIntent(intent, approved);
+            }
+            publishExecutable(update, permit.resolve(UPDATE), updateHash);
+            publishExecutable(verifier, permit.resolve(VERIFIER), verifierHash);
+            Files.move(intent, authority, StandardCopyOption.ATOMIC_MOVE);
+            SystemUpdatePublication.syncDirectory(permit);
+            return resumed ? "RESUMED" : "APPROVED";
+        }
+    }
+
+    private static boolean checkIssued(Path authority, Properties expected) throws IOException {
+        if (Files.notExists(authority, NOFOLLOW_LINKS)) {
+            return false;
+        }
+        requireBinding(authority, expected);
+        requireDigest(authority.resolveSibling(UPDATE), expected.getProperty("updateSha256"), true);
+        requireDigest(authority.resolveSibling(VERIFIER), expected.getProperty("verifierSha256"), true);
+        return true;
+    }
+
+    private static void publishIntent(Path intent, Properties approved) throws IOException {
         var bytes = new ByteArrayOutputStream();
         approved.store(bytes, "SystemUpdate execution authority");
         if (bytes.size() > MAX_PERMIT) {
             throw new IOException("SystemUpdate execution authority exceeds the supported size");
         }
-        Path pending = permit.resolve(".authority");
-        writeNew(pending, bytes.toByteArray(), APPROVAL);
-        requireTrusted(pending, false, false);
-        Files.move(pending, permit.resolve("authority"), StandardCopyOption.ATOMIC_MOVE);
-        SystemUpdatePublication.syncDirectory(permit);
+        Path temporary = intent.resolveSibling(".authority-" + UUID.randomUUID());
+        try {
+            writeNew(temporary, bytes.toByteArray(), APPROVAL);
+            requireBinding(temporary, approved);
+            Files.move(temporary, intent, StandardCopyOption.ATOMIC_MOVE);
+            SystemUpdatePublication.syncDirectory(intent.getParent());
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
     }
 
     public static void main(String[] arguments) {
@@ -281,9 +341,8 @@ public final class SystemUpdateExecution {
             if (!ROOT_UID.matcher(Files.readString(PROCESS_STATUS)).find()) {
                 throw new IOException("SystemUpdate execution approval requires local UID 0");
             }
-            issue(arguments[0], arguments[1], Path.of(arguments[2]), absoluteSource(arguments[3]), arguments[4],
-                    absoluteSource(arguments[5]), arguments[6]);
-            System.out.println("APPROVED");
+            System.out.println(issue(arguments[0], arguments[1], Path.of(arguments[2]), absoluteSource(arguments[3]),
+                    arguments[4], absoluteSource(arguments[5]), arguments[6]));
         } catch (IOException | IllegalArgumentException e) {
             System.err.println("SystemUpdate execution approval refused: " + e.getMessage());
             System.exit(1);
