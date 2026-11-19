@@ -19,6 +19,9 @@ SYSTEM = Path('/run/systemd/system')
 STORE = Path('/opt/eclipse/kura-deployment-main-gate')
 RECEIPT = STORE / 'transition.json'
 MASK = SYSTEM / UNIT
+GENERATOR_DIRECTORY = Path('/etc/systemd/system-generators')
+GENERATOR = GENERATOR_DIRECTORY / 'kura-deployment-main-transition'
+GENERATED_MASK = Path('/run/systemd/generator.early') / UNIT
 ROOT_ACTIONS = {'replace', 'remove', 'deconfigure'}
 PROPERTIES = {'LoadState', 'ActiveState', 'MainPID', 'ControlPID', 'Job'}
 OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -115,11 +118,17 @@ def read_state():
         raw = stream.read(2049)
     require(len(raw) <= 2048, 'oversized Deployment Main transition record')
     row = json.loads(raw)
-    require(isinstance(row, dict) and row.keys() == {'schema', 'root', 'boot', 'action', 'anchor', 'device', 'inode'}
-            and row['schema'] == 1 and row['root'] == identity() and row['boot'] == current_boot()
-            and row['action'] in ROOT_ACTIONS and re.fullmatch(r'\.kura-deployment-[0-9a-f]{32}', row['anchor'])
-            and type(row['device']) is int and type(row['inode']) is int,
-            'Deployment Main transition does not match its original Root or boot')
+    require(isinstance(row, dict) and row.get('root') == identity() and row.get('action') in ROOT_ACTIONS
+            and re.fullmatch(r'\.kura-deployment-[0-9a-f]{32}', row.get('anchor', ''))
+            and type(row.get('device')) is int and type(row.get('inode')) is int,
+            'Deployment Main transition does not match its original Root')
+    if row.get('schema') == 1:
+        require(row.keys() == {'schema', 'root', 'boot', 'action', 'anchor', 'device', 'inode'}
+                and row['boot'] == current_boot(), 'legacy Deployment Main transition requires its original boot')
+    else:
+        require(row.get('schema') == 2 and row.keys() ==
+                {'schema', 'root', 'action', 'anchor', 'device', 'inode', 'sha256'}
+                and re.fullmatch(r'[0-9a-f]{64}', row['sha256']), 'invalid Deployment Main generator binding')
     return row
 
 
@@ -149,6 +158,78 @@ def owned_symlink(path, row):
             and (inode.st_dev, inode.st_ino) == (row['device'], row['inode']))
 
 
+def generator_content(anchor):
+    # This is deliberately independent of /opt and of the installed package at boot.
+    return (f'#!/bin/sh\n# Deployment Main transition {anchor}\n'
+            '[ "$#" -eq 3 ] || exit 1\n'
+            'exec /usr/bin/ln -s -- /dev/null "$2/kura.service"\n').encode('ascii')
+
+
+def original_generator(path, row):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, 'rb') as stream:
+        inode = os.fstat(stream.fileno())
+        return (stat.S_ISREG(inode.st_mode) and inode.st_uid == inode.st_gid == 0
+                and stat.S_IMODE(inode.st_mode) == 0o755 and 1 <= inode.st_nlink <= 2
+                and (inode.st_dev, inode.st_ino) == (row['device'], row['inode'])
+                and stream.read(512) == generator_content(row['anchor'])
+                and hashlib.sha256(generator_content(row['anchor'])).hexdigest() == row['sha256'])
+
+
+def create_generator_intent(action):
+    root_directory(GENERATOR_DIRECTORY.parent)
+    try:
+        GENERATOR_DIRECTORY.mkdir(mode=0o755)
+    except FileExistsError:
+        pass
+    root_directory(GENERATOR_DIRECTORY)
+    sync(GENERATOR_DIRECTORY.parent)
+    require(not os.path.lexists(GENERATOR) and not os.path.lexists(GENERATED_MASK),
+            'preserve the independent Main generator or early unit')
+    anchor = GENERATOR_DIRECTORY / ('.kura-deployment-' + uuid.uuid4().hex)
+    content = generator_content(anchor.name)
+    fd = os.open(anchor, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    with os.fdopen(fd, 'wb') as stream:
+        os.fchmod(stream.fileno(), 0o755)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+        inode = os.fstat(stream.fileno())
+    sync(GENERATOR_DIRECTORY)
+    row = dict(schema=2, root=identity(), action=action, anchor=anchor.name, device=inode.st_dev,
+               inode=inode.st_ino, sha256=hashlib.sha256(content).hexdigest())
+    persist(row)
+    return row
+
+
+def activate_generator(row):
+    root_directory(GENERATOR_DIRECTORY)
+    anchor = GENERATOR_DIRECTORY / row['anchor']
+    require(original_generator(anchor, row), 'the original Deployment Main generator anchor differs')
+    if not os.path.lexists(GENERATOR):
+        os.link(anchor, GENERATOR, follow_symlinks=False)
+        sync(GENERATOR_DIRECTORY)
+    require(original_generator(GENERATOR, row), 'preserve the independent Main generator')
+    systemctl('daemon-reload')
+    require(GENERATED_MASK.is_symlink() and GENERATED_MASK.lstat().st_uid == 0
+            and os.readlink(GENERATED_MASK) == '/dev/null' and main_state() == 'masked',
+            'the deployed Main generator did not produce an effective early mask')
+
+
+def activate_legacy(row):
+    anchor = SYSTEM / row['anchor']
+    require(owned_symlink(anchor, row), 'the original Deployment Main mask anchor differs')
+    if not os.path.lexists(MASK):
+        os.link(anchor, MASK, follow_symlinks=False)
+        sync(SYSTEM)
+    require(owned_symlink(MASK, row), 'preserve the independent runtime Main unit path')
+    systemctl('daemon-reload')
+    require(main_state() == 'masked', 'the installed Main legacy mask is not effective for this layout')
+
+
 def begin(action):
     require(action in ROOT_ACTIONS, 'invalid Deployment maintenance action')
     if not SYSTEM.is_dir():
@@ -159,49 +240,45 @@ def begin(action):
     root_directory(SYSTEM)
     with locked_store():
         row = read_state()
+        main_state()
         if row is None:
-            if main_state() == 'masked':
-                return
-            require(not os.path.lexists(MASK), 'preserve the existing runtime Main unit path')
-            anchor = SYSTEM / ('.kura-deployment-' + uuid.uuid4().hex)
-            anchor.symlink_to('/dev/null')
-            sync(SYSTEM)
-            inode = anchor.lstat()
-            row = dict(schema=1, root=identity(), boot=current_boot(), action=action, anchor=anchor.name,
-                       device=inode.st_dev, inode=inode.st_ino)
-            persist(row)
+            row = create_generator_intent(action)
         else:
             require(row['action'] == action or (row['action'] == 'replace' and action == 'remove'),
                     'a different original Deployment Main transition is pending')
-            anchor = SYSTEM / row['anchor']
-        require(owned_symlink(anchor, row), 'the original Deployment Main mask anchor differs')
-        if not os.path.lexists(MASK):
-            os.link(anchor, MASK, follow_symlinks=False)
-            sync(SYSTEM)
-        require(owned_symlink(MASK, row), 'preserve the independent runtime Main unit path')
-        systemctl('daemon-reload')
-        require(main_state() == 'masked', 'the installed Main mask is not effective for this layout')
+        if row['schema'] == 1:
+            activate_legacy(row)
+        else:
+            activate_generator(row)
 
 
 def release(expected):
     if not os.path.lexists(RECEIPT):
         return
-    require(SYSTEM.is_dir(), 'cannot release the original Deployment Main mask outside its boot')
+    require(SYSTEM.is_dir(), 'cannot release the original Deployment Main gate without systemd')
     root_directory(SYSTEM)
     with locked_store():
         row = read_state()
         if row is None or row['action'] not in expected:
             return
-        anchor = SYSTEM / row['anchor']
-        if owned_symlink(MASK, row):
-            MASK.unlink()
-            sync(SYSTEM)
-        # A separate local mask or link is never removed.
+        if row['schema'] == 1:
+            directory, entry, owned = SYSTEM, MASK, owned_symlink
+        else:
+            directory, entry, owned = GENERATOR_DIRECTORY, GENERATOR, original_generator
+            root_directory(directory)
+        anchor = directory / row['anchor']
+        if os.path.lexists(anchor):
+            require(owned(anchor, row), 'the original Deployment Main gate anchor differs')
+        if row['schema'] == 2 and os.path.lexists(entry):
+            require(owned(entry, row), 'the original Deployment Main generator differs; preserve the transition')
+        if owned(entry, row):
+            entry.unlink()
+            sync(directory)
+        # A separate administrator mask, generator or linked unit is never removed.
         systemctl('daemon-reload')
         if os.path.lexists(anchor):
-            require(owned_symlink(anchor, row), 'the original Deployment Main mask anchor differs')
             anchor.unlink()
-            sync(SYSTEM)
+            sync(directory)
         RECEIPT.unlink()
         sync(STORE)
 
