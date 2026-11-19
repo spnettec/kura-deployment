@@ -1777,6 +1777,7 @@ public class CloudDeploymentHandlerV2Test {
 
         CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
         this.handlers.add(handler);
+        TestUtil.setFieldValue(handler, "installVerificationDir", this.directory.toString());
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
         final DeploymentHookManager manager = getDeploymentHookManager();
@@ -1831,6 +1832,7 @@ public class CloudDeploymentHandlerV2Test {
 
         CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
         this.handlers.add(handler);
+        TestUtil.setFieldValue(handler, "installImplementation", mock(InstallImpl.class));
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
         final DeploymentHookManager manager = getDeploymentHookManager();

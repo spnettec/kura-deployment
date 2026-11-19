@@ -559,11 +559,12 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
         this.downloadOptions = options;
         downloadImplementation = createDownloadImpl(options);
+        downloadImplementation.setVerificationDirectory(this.installVerificationDir);
 
         boolean alreadyDownloaded = false;
 
         try {
-            alreadyDownloaded = downloadImplementation.isAlreadyDownloaded();
+            alreadyDownloaded = !options.isDownloadForced() && downloadImplementation.isAlreadyDownloaded();
         } catch (KuraException ex) {
             response.setResponseCode(KuraResponsePayload.RESPONSE_CODE_ERROR);
             response.setException(ex);
@@ -592,7 +593,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
             downloadImplementation.setSslManager(this.sslManagerService);
             downloadImplementation.setAlreadyDownloadedFlag(alreadyDownloaded);
-            downloadImplementation.setVerificationDirectory(this.installVerificationDir);
             downloadImplementation.setMaxDownloadSizeBytes(getFileDownloadSizeMaxBytes());
 
             Map<String, String> requestProperties = requestContext.getContextProperties();
@@ -650,6 +650,9 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         try {
             dpFile = getDpDownloadFile(options);
             alreadyDownloaded = DownloadFileUtilities.existsAsRegularFile(dpFile.toPath());
+            if (alreadyDownloaded && options.getSystemUpdate()) {
+                this.installImplementation.checkSystemUpdatePublication(dpFile);
+            }
         } catch (IOException ex) {
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
@@ -685,7 +688,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
                         installDownloadedFile(dpFile, CloudDeploymentHandlerV2.this.installOptions);
                     } catch (KuraException e) {
                         logger.error("Impossible to send an exception message to the cloud platform");
-                        if (dpFile != null) {
+                        if (dpFile != null && !options.getSystemUpdate()) {
                             dpFile.delete();
                         }
                     } finally {

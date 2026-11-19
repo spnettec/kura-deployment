@@ -21,6 +21,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Date;
@@ -38,6 +39,8 @@ import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.DeploymentPackageOptions;
 import org.eclipse.kura.core.deployment.InstallStatus;
 import org.eclipse.kura.core.deployment.download.DeploymentPackageDownloadOptions;
+import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
+import org.eclipse.kura.core.deployment.download.SystemUpdatePublication;
 import org.eclipse.kura.core.deployment.util.FileUtilities;
 import org.eclipse.kura.core.linux.executor.LinuxSignal;
 import org.eclipse.kura.executor.Command;
@@ -145,22 +148,43 @@ public class InstallImpl {
         }
     }
 
-    public void installSh(DeploymentPackageOptions options, File shFile) throws KuraException {
-
-        updateInstallPersistance(shFile.getName(), options);
-
-        // Script Exec
-        CommandStatus status;
-        String shFilePath;
-        try {
-            shFilePath = shFile.getCanonicalPath();
-        } catch (IOException e) {
-            throw new KuraProcessExecutionErrorException(e, "Failed to get script path");
+    public void checkSystemUpdatePublication(File script) throws IOException {
+        Path path = systemUpdatePath(script);
+        try (SystemUpdatePublication publication = openPublication(path)) {
+            publication.requirePublished(path);
         }
+    }
 
+    private SystemUpdatePublication openPublication(Path path) throws IOException {
+        return SystemUpdatePublication.open(Path.of(this.installVerifDir), path.getFileName().toString());
+    }
+
+    private static Path systemUpdatePath(File script) throws IOException {
+        Path original = script.toPath().toAbsolutePath();
+        Path path = original.getParent().toRealPath().resolve(original.getFileName());
+        if (!DownloadFileUtilities.existsAsRegularFile(path)) {
+            throw new IOException("The SystemUpdate script is unavailable");
+        }
+        return path;
+    }
+
+    public void installSh(DeploymentPackageOptions options, File shFile) throws KuraException {
+        try {
+            Path path = systemUpdatePath(shFile);
+            try (SystemUpdatePublication publication = openPublication(path)) {
+                publication.requirePublished(path);
+                updateInstallPersistance(shFile.getName(), options);
+                executeSystemUpdateScript(path.toString());
+            }
+        } catch (IOException e) {
+            throw new KuraProcessExecutionErrorException(e, "SystemUpdate publication is unavailable");
+        }
+    }
+
+    private void executeSystemUpdateScript(String shFilePath) throws KuraException {
         Command command = new Command(new String[] { "chmod", "700", shFilePath });
         command.setTimeout(60);
-        status = this.executorService.execute(command);
+        CommandStatus status = this.executorService.execute(command);
         if (!status.getExitStatus().isSuccessful()) {
             throw new KuraProcessExecutionErrorException("Failed to change file mode");
         }
@@ -169,7 +193,6 @@ public class InstallImpl {
         if (!status.getExitStatus().isSuccessful()) {
             throw new KuraProcessExecutionErrorException("Failed to execute script");
         }
-
     }
 
     public void installInProgressSyncMessage(KuraResponsePayload respPayload) {
@@ -217,9 +240,18 @@ public class InstallImpl {
         if (verificationDir.listFiles() != null) {
 
             for (File fileEntry : verificationDir.listFiles()) {
-                if (fileEntry.isFile() && (fileEntry.getName().endsWith(".sh") || fileEntry.getName().endsWith(".bat"))
+                if (Files.isRegularFile(fileEntry.toPath(), LinkOption.NOFOLLOW_LINKS)
+                        && (fileEntry.getName().endsWith(".sh") || fileEntry.getName().endsWith(".bat"))
                         && isCorrectNotificationPublisher(notificationPublisherPid, fileEntry.getName())) {
-                    runScriptAndNotify(notificationPublisher, fileEntry);
+                    try (SystemUpdatePublication publication = SystemUpdatePublication
+                            .openVerifier(fileEntry.toPath())) {
+                        if (publication != null) {
+                            publication.requireVerifier();
+                        }
+                        runScriptAndNotify(notificationPublisher, fileEntry);
+                    } catch (IOException e) {
+                        logger.warn("SystemUpdate verifier publication is unavailable", e);
+                    }
 
                 }
             }

@@ -35,6 +35,7 @@ import org.eclipse.kura.core.deployment.download.DownloadCountingOutputStream;
 import org.eclipse.kura.core.deployment.download.DownloadFactory;
 import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
 import org.eclipse.kura.core.deployment.download.DownloadOptions;
+import org.eclipse.kura.core.deployment.download.SystemUpdatePublication;
 import org.eclipse.kura.core.deployment.progress.ProgressEvent;
 import org.eclipse.kura.core.deployment.progress.ProgressListener;
 import org.eclipse.kura.core.deployment.util.HashUtil;
@@ -124,22 +125,43 @@ public class DownloadImpl implements ProgressListener {
         this.completedTransfers.clear();
         try {
             dpFile = DownloadFileUtilities.getDpDownloadFile(this.options);
-            if (useExisting) {
-                if (!DownloadFileUtilities.existsAsRegularFile(dpFile.toPath())) {
-                    throw new IOException("The downloaded artifact is unavailable");
-                }
-                verifyChecksum(dpFile);
-            } else {
-                try (StagedDownload artifact = stageDownload(dpFile.toPath(), this.options.getDeployUri(), downloadIndex)) {
-                    downloadIndex++;
-                    if (this.options.getVerifierURL() != null) {
-                        Path verifierPath = DownloadFileUtilities.getVerifierFile(this.options, this.verificationDirectory);
-                        try (StagedDownload verifier = stageDownload(verifierPath, this.options.getVerifierURL(),
-                                downloadIndex)) {
-                            verifier.publish();
+            try (SystemUpdatePublication publication = openPublication(dpFile)) {
+                if (useExisting) {
+                    if (publication != null) {
+                        publication.requirePublished(dpFile.toPath());
+                    }
+                    if (!DownloadFileUtilities.existsAsRegularFile(dpFile.toPath())) {
+                        throw new IOException("The downloaded artifact is unavailable");
+                    }
+                    verifyChecksum(dpFile);
+                } else {
+                    boolean pair = publication != null && this.options.getVerifierURL() != null;
+                    if (publication != null) {
+                        publication.requireNewDownload(dpFile.toPath(), this.options.getJobId());
+                        if (!pair) {
+                            publication.requireUnpaired(dpFile.toPath());
                         }
                     }
-                    artifact.publish();
+                    try (StagedDownload artifact = stageDownload(dpFile.toPath(), this.options.getDeployUri(),
+                            downloadIndex)) {
+                        downloadIndex++;
+                        if (this.options.getVerifierURL() != null) {
+                            Path verifierPath = DownloadFileUtilities.getVerifierFile(this.options,
+                                    this.verificationDirectory);
+                            try (StagedDownload verifier = stageDownload(verifierPath, this.options.getVerifierURL(),
+                                    downloadIndex)) {
+                                if (pair) {
+                                    publication.publish(artifact.target(), artifact.temporary(), verifier.target(),
+                                            verifier.temporary(), this.options.getJobId());
+                                } else {
+                                    verifier.publish();
+                                }
+                            }
+                        }
+                        if (!pair) {
+                            artifact.publish();
+                        }
+                    }
                 }
             }
         } catch (CancellationException e) {
@@ -175,11 +197,23 @@ public class DownloadImpl implements ProgressListener {
         }
     }
 
+    private SystemUpdatePublication openPublication(File file) throws IOException {
+        if (!this.options.getSystemUpdate()) {
+            return null;
+        }
+        if (this.verificationDirectory == null) {
+            throw new IOException("SystemUpdate verification directory is unavailable");
+        }
+        return SystemUpdatePublication.open(Path.of(this.verificationDirectory), file.getName());
+    }
+
     public boolean isAlreadyDownloaded() throws KuraException {
         try {
             File dp = DownloadFileUtilities.getDpDownloadFile(this.options);
-
-            return DownloadFileUtilities.existsAsRegularFile(dp.toPath());
+            try (SystemUpdatePublication publication = openPublication(dp)) {
+                return publication == null ? DownloadFileUtilities.existsAsRegularFile(dp.toPath())
+                        : publication.isAvailable(dp.toPath());
+            }
         } catch (Exception e) {
             throw new KuraException(KuraErrorCode.INTERNAL_ERROR, e);
         }
@@ -187,7 +221,13 @@ public class DownloadImpl implements ProgressListener {
 
     public boolean deleteDownloadedFile() throws KuraException {
         try {
-            return DownloadFileUtilities.deleteDownloadedFile(this.options);
+            File dp = DownloadFileUtilities.getDpDownloadFile(this.options);
+            try (SystemUpdatePublication publication = openPublication(dp)) {
+                if (publication != null) {
+                    return publication.retire(dp.toPath());
+                }
+                return DownloadFileUtilities.deleteDownloadedFile(this.options);
+            }
         } catch (Exception e) {
             throw new KuraException(KuraErrorCode.INTERNAL_ERROR, e);
         }

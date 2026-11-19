@@ -107,7 +107,7 @@ public class DownloadImplTest {
         assertEquals("previous verifier", Files.readString(verifier));
         verify(options.getDeploymentHook(), times(0)).postDownload(any(), any());
         try (var entries = Files.list(this.tempDir)) {
-            assertEquals(2, entries.count());
+            assertEquals(2, entries.filter(path -> !path.getFileName().toString().endsWith(".lock")).count());
         }
     }
 
