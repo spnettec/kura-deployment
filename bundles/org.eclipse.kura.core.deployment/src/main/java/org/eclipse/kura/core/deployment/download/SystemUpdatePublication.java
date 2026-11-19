@@ -20,6 +20,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.Properties;
 import java.util.Set;
@@ -35,6 +36,10 @@ public final class SystemUpdatePublication implements AutoCloseable {
     private static final String COMMITTED = "COMMITTED";
     private static final String RETIRING = "RETIRING";
     private static final String RETIRED = "RETIRED";
+    private static final String ROLLING_BACK = "ROLLING_BACK";
+    private static final String ROLLED_BACK = "ROLLED_BACK";
+    private static final Set<String> PHASES = Set.of(PREPARED, COMMITTED, RETIRING, RETIRED, ROLLING_BACK,
+            ROLLED_BACK);
     private static final Set<Path> LOCAL_LOCKS = ConcurrentHashMap.newKeySet();
     private static final Set<String> FIELDS = Set.of("schema", "id", "job", "phase", "script", "scriptSha256",
             "scriptFileKey", "verifierSha256", "verifierFileKey", "oldScript", "oldVerifier", "oldScriptSha256",
@@ -156,6 +161,9 @@ public final class SystemUpdatePublication implements AutoCloseable {
             if (RETIRING.equals(previous.getProperty("phase"))) {
                 throw new IOException("SystemUpdate retirement is unresolved; retain the original receipt");
             }
+            if (rollbackPhase(previous.getProperty("phase"))) {
+                throw new IOException("SystemUpdate rollback receipt holds this slot");
+            }
             if (Long.toString(job).equals(previous.getProperty("job"))) {
                 throw new IOException("SystemUpdate job already has a publication receipt");
             }
@@ -211,6 +219,9 @@ public final class SystemUpdatePublication implements AutoCloseable {
         }
         requireScript(row, script);
         String phase = row.getProperty("phase");
+        if (rollbackPhase(phase)) {
+            throw new IOException("SystemUpdate rollback receipt holds this slot");
+        }
         if (RETIRED.equals(phase)) {
             return false;
         }
@@ -241,6 +252,111 @@ public final class SystemUpdatePublication implements AutoCloseable {
         row.setProperty("phase", RETIRED);
         write(row);
         return true;
+    }
+
+    /** Restores local preimages under the original receipt. This does not admit either script for execution. */
+    boolean restoreOriginal(String expectedId) throws IOException {
+        Properties row = read();
+        if (row == null || !row.getProperty("id").equals(expectedId)) {
+            throw new IOException("SystemUpdate recovery receipt does not match");
+        }
+        Path script = parseScript(row);
+        requireScript(row, script);
+        if (!script.getParent().toRealPath().equals(script.getParent())) {
+            throw new IOException("SystemUpdate recovery directory changed");
+        }
+        String phase = row.getProperty("phase");
+        boolean prepared = PREPARED.equals(phase);
+        if (!prepared && !rollbackPhase(phase)) {
+            throw new IOException("SystemUpdate receipt is not awaiting recovery");
+        }
+
+        // Check both preimages and both visible paths before creating the recovery intent.
+        Restoration primary = restoration(row, "script", "oldScript", script);
+        Restoration secondary = restoration(row, "verifier", "oldVerifier", this.verifier);
+        if (prepared) {
+            if (primary.needsRestore() && secondary.needsRestore()) {
+                throw new IOException("Both SystemUpdate artifacts already match the original publication");
+            }
+            String member = primary.needsRestore() ? "script" : secondary.needsRestore() ? "verifier" : "none";
+            row.setProperty("rollbackMember", member);
+            row.setProperty("phase", ROLLING_BACK);
+            write(row);
+        } else {
+            requireRecoveryState(row, "script", primary);
+            requireRecoveryState(row, "verifier", secondary);
+        }
+        if (ROLLED_BACK.equals(phase)) {
+            return false;
+        }
+        restoreMember(row, "verifier", "oldVerifier", this.verifier);
+        restoreMember(row, "script", "oldScript", script);
+        row.setProperty("phase", ROLLED_BACK);
+        write(row);
+        return true;
+    }
+
+    private static boolean rollbackPhase(String phase) {
+        return ROLLING_BACK.equals(phase) || ROLLED_BACK.equals(phase);
+    }
+
+    private static void requireRecoveryState(Properties row, String key, Restoration member) throws IOException {
+        boolean selected = key.equals(row.getProperty("rollbackMember"));
+        boolean restored = ROLLED_BACK.equals(row.getProperty("phase"));
+        if ((member.needsRestore() && (restored || !selected))
+                || (selected && !member.needsRestore()
+                        && !DownloadFileUtilities.existsAsRegularFile(member.abandoned()))) {
+            throw new IOException("SystemUpdate rollback evidence changed");
+        }
+    }
+
+    private static Restoration restoration(Properties row, String candidateKey, String originalKey, Path target)
+            throws IOException {
+        String original = row.getProperty(originalKey);
+        Path backup = original.isEmpty() ? null : target.resolveSibling(original);
+        if (backup != null && (!DownloadFileUtilities.existsAsRegularFile(backup)
+                || !hash(backup).equals(row.getProperty(originalKey + "Sha256")))) {
+            throw new IOException("SystemUpdate preimage does not match its receipt");
+        }
+        Path abandoned = target.resolveSibling(".publication-abandoned-" + row.getProperty("id") + "-" + candidateKey);
+        if (DownloadFileUtilities.existsAsRegularFile(abandoned) && !exact(row, candidateKey, abandoned, true)) {
+            throw new IOException("Preserved SystemUpdate candidate does not match its original receipt");
+        }
+        boolean exists = DownloadFileUtilities.existsAsRegularFile(target);
+        if (backup == null ? !exists : exists && Files.isSameFile(backup, target)) {
+            return new Restoration(backup, abandoned, false);
+        }
+        if (!exact(row, candidateKey, target, true)) {
+            throw new IOException("Published SystemUpdate member is neither its original nor its recorded candidate");
+        }
+        return new Restoration(backup, abandoned, true);
+    }
+
+    private static void restoreMember(Properties row, String candidateKey, String originalKey, Path target)
+            throws IOException {
+        Restoration member = restoration(row, candidateKey, originalKey, target);
+        if (!member.needsRestore()) {
+            return;
+        }
+        if (!DownloadFileUtilities.existsAsRegularFile(member.abandoned())) {
+            Files.createLink(member.abandoned(), target);
+            syncDirectory(target.getParent());
+        }
+        if (member.backup() == null) {
+            Files.delete(target);
+            syncDirectory(target.getParent());
+        } else {
+            Path link = target.resolveSibling(".publication-restore-" + UUID.randomUUID());
+            Files.createLink(link, member.backup());
+            try {
+                replace(link, target);
+            } finally {
+                Files.deleteIfExists(link);
+            }
+        }
+    }
+
+    private record Restoration(Path backup, Path abandoned, boolean needsRestore) {
     }
 
     private static void deleteBackup(Path artifact, String name) {
@@ -295,8 +411,12 @@ public final class SystemUpdatePublication implements AutoCloseable {
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid SystemUpdate publication receipt", e);
         }
-        if (!row.stringPropertyNames().equals(FIELDS) || !"1".equals(row.getProperty("schema"))
-                || !Set.of(PREPARED, COMMITTED, RETIRING, RETIRED).contains(row.getProperty("phase"))
+        Set<String> names = new HashSet<>(row.stringPropertyNames());
+        boolean memberPresent = names.remove("rollbackMember");
+        if (!names.equals(FIELDS) || !"1".equals(row.getProperty("schema"))
+                || !PHASES.contains(row.getProperty("phase"))
+                || memberPresent != rollbackPhase(row.getProperty("phase"))
+                || (memberPresent && !Set.of("none", "script", "verifier").contains(row.getProperty("rollbackMember")))
                 || !row.getProperty("id").matches("[0-9a-f-]{36}")
                 || !row.getProperty("job").matches("-?[0-9]{1,19}")
                 || !row.getProperty("scriptSha256").matches("[0-9a-f]{64}")
