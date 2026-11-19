@@ -22,6 +22,7 @@ import sys
 DESTINATIONS = Path('/opt/eclipse/kura-deployment-files')
 APPROVALS = Path('/opt/eclipse/kura-filemove-approvals')
 JOURNAL = Path('/opt/eclipse/kura-filemove-state')
+SOURCE_RECEIPTS = Path('/opt/eclipse/kura-filemove-source-receipts')
 MAX_BYTES = 64 * 1024 * 1024
 MAX_RECORD = 2048
 PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
@@ -38,6 +39,9 @@ SYSTEMCTL = ('/usr/bin/systemctl', '--system', '--no-ask-password', 'show', '--a
              '--property=MainPID,ControlGroup,InvocationID,ActiveState', MAIN_UNIT)
 HEADER = re.compile(rb'PUBLISH1 (-?(?:0|[1-9][0-9]{0,18})) (COPY|MOVE) ([01]) '
                     rb'([A-Za-z0-9][A-Za-z0-9._-]{0,127}) ([0-9]{1,8})\n')
+MOVE_HEADER = re.compile(rb'MOVE2 (-?(?:0|[1-9][0-9]{0,18})) ([01]) '
+                         rb'([A-Za-z0-9][A-Za-z0-9._-]{0,127}) ([0-9]{1,8}) ([0-9a-f]{64})\n')
+SOURCE_DONE = re.compile(rb'SOURCE_DONE1 (-?(?:0|[1-9][0-9]{0,18})) ([0-9a-f]{64})\n')
 JOB = re.compile(r'-?(0|[1-9][0-9]{0,18})')
 TEMPORARY = re.compile(r'\.filemove-[0-9a-f]{32}')
 RENAME_NOREPLACE = ctypes.CDLL(None, use_errno=True).renameat2
@@ -105,11 +109,16 @@ def record_bytes(value):
 
 
 def write_record(directory, name, value):
+    write_bytes(directory, name, record_bytes(value))
+
+
+def write_bytes(directory, name, value, mode=0o600):
     temporary = '.record-' + secrets.token_hex(16)
     try:
         with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                0o600, dir_fd=directory), 'wb') as stream:
-            stream.write(record_bytes(value))
+            os.fchmod(stream.fileno(), mode)
+            stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
         if RENAME_NOREPLACE(directory, os.fsencode(temporary), directory, os.fsencode(name), 1) != 0:
@@ -199,7 +208,73 @@ def outcome(journal, approval):
     if claim is not None:
         require(claim == approval, 'claim belongs to a different original operation')
         return 'UNKNOWN'
+    if source_binding(journal, approval) is not None:
+        return 'UNKNOWN'
     return None
+
+
+def source_binding(journal, approval):
+    original = read_record(journal, approval['job'] + '.source')
+    if original is not None:
+        proof = original.get('proof')
+        require(approval['operation'] == 'MOVE' and isinstance(proof, str)
+                and re.fullmatch('[0-9a-f]{64}', proof) and original == dict(approval, proof=proof),
+                'original MOVE source binding differs')
+    return original
+
+
+def operation_outcome(journal, approval):
+    result = outcome(journal, approval)
+    if result == 'ALREADY_APPLIED':
+        source = source_binding(journal, approval)
+        if source is not None:
+            done = read_record(journal, approval['job'] + '.source-done')
+            if done is None:
+                return 'DESTINATION_APPLIED_SOURCE_PENDING'
+            require(done == source, 'MOVE completion differs from its original source')
+    return result
+
+
+def receipt_bytes(journal, source):
+    publication = read_record(journal, source['job'] + '.publication')
+    require(publication is not None and publication.get('approval') ==
+            {key: value for key, value in source.items() if key != 'proof'},
+            'original MOVE target inode record differs')
+    return ('MOVE-TARGET1\n' + source['job'] + '\n' + source['proof'] + '\n' + source['sha256'] + '\n'
+            + source['root'] + '\n' + source['destination'] + '\n'
+            + str(publication['device']) + '\n' + str(publication['inode']) + '\n').encode('ascii')
+
+
+def has_source_receipt(journal, source):
+    with descriptor(open_directory(SOURCE_RECEIPTS)) as receipts:
+        try:
+            fd = os.open(source['job'] + '.receipt', OPEN_FILE, dir_fd=receipts)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd, 'rb') as stream:
+            metadata = os.fstat(stream.fileno())
+            require(safe_file(metadata) and stat.S_IMODE(metadata.st_mode) == 0o444
+                    and stream.read(512) == receipt_bytes(journal, source), 'original MOVE destination receipt differs')
+    return True
+
+
+def resolve_source_receipt(journal, source):
+    if source is not None and not has_source_receipt(journal, source):
+        with descriptor(open_directory(SOURCE_RECEIPTS)) as receipts:
+            write_bytes(receipts, source['job'] + '.receipt', receipt_bytes(journal, source), 0o444)
+
+
+def record_source_done(journal, job, proof):
+    approval = original_approval(job)
+    source = source_binding(journal, approval)
+    require(source is not None and source['proof'] == proof and outcome(journal, approval) == 'ALREADY_APPLIED'
+            and has_source_receipt(journal, source), 'MOVE has no bound source and destination confirmation')
+    existing = read_record(journal, job + '.source-done')
+    if existing is None:
+        write_record(journal, job + '.source-done', source)
+    else:
+        require(existing == source, 'MOVE completion differs from its original source')
+    return 'MOVE_COMPLETED'
 
 
 def check_destination(directory, name, overwrite):
@@ -228,13 +303,15 @@ def receive_file(stream, directory, temporary, approval):
         os.fsync(output.fileno())
 
 
-def publish_reviewed(files, journal, temporary, approval):
+def publish_reviewed(files, journal, temporary, approval, source_proof=None):
     name = approval['destination']
     job = approval['job']
     staged = os.stat(temporary, dir_fd=files, follow_symlinks=False)
     require(safe_file(staged) and stat.S_IMODE(staged.st_mode) == 0o644 and staged.st_size == approval['size'],
             'reviewed stage identity differs')
     os.fsync(files)
+    if source_proof is not None:
+        write_record(journal, job + '.source', dict(approval, proof=source_proof))
     write_record(journal, job + '.claim', approval)
     write_record(journal, job + '.publication',
                  dict(schema=1, approval=approval, stage=temporary, device=staged.st_dev, inode=staged.st_ino))
@@ -245,6 +322,7 @@ def publish_reviewed(files, journal, temporary, approval):
         os.unlink(temporary, dir_fd=files)
     os.fsync(files)
     write_record(journal, job + '.result', dict(approval, outcome='APPLIED'))
+    resolve_source_receipt(journal, source_binding(journal, approval))
 
 
 def same_reviewed_file(inode, original):
@@ -258,7 +336,9 @@ def reconcile(job):
           descriptor(open_directory(DESTINATIONS)) as files):
         approval = original_approval(job)
         prior = outcome(journal, approval)
-        if prior != 'UNKNOWN':
+        source = source_binding(journal, approval)
+        receipt_missing = source is not None and not has_source_receipt(journal, source)
+        if prior != 'UNKNOWN' and not (prior == 'ALREADY_APPLIED' and receipt_missing):
             return prior or 'NOT_DISPATCHED'
         original = read_record(journal, job + '.publication')
         if original is None:
@@ -282,12 +362,25 @@ def reconcile(job):
                 require(same_reviewed_file(stage, original) and stage.st_nlink == 2, 'original stage link differs')
                 os.unlink(original['stage'], dir_fd=files)
         os.fsync(files)
-        write_record(journal, job + '.result', dict(approval, outcome='APPLIED'))
+        if prior == 'UNKNOWN':
+            write_record(journal, job + '.result', dict(approval, outcome='APPLIED'))
+        resolve_source_receipt(journal, source)
         return 'RECOVERED'
 
 
 def respond(connection, status):
     connection.sendall(status.encode() + b'\n')
+
+
+def check_pending_destination(journal, approval):
+    for name in os.listdir(journal):
+        if not name.endswith('.source'):
+            continue
+        other = read_record(journal, name)
+        if other.get('destination') == approval['destination']:
+            original = original_approval(name.removesuffix('.source'))
+            require(operation_outcome(journal, original) == 'ALREADY_APPLIED',
+                    'protected destination is reserved by the original incomplete MOVE')
 
 
 def process(connection, source):
@@ -296,16 +389,35 @@ def process(connection, source):
         connection.settimeout(20)
         with descriptor(connection.getsockopt(socket.SOL_SOCKET, PEER_PIDFD)) as pidfd:
             main = only_main(connection, pidfd)
-            approval = approval_for(parse_header(source.readline(256)))
+            line = source.readline(256)
+            done = SOURCE_DONE.fullmatch(line)
+            if done is not None:
+                require(not source.read(1), 'unexpected MOVE acknowledgement payload')
+                with descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal):
+                    require(read_record(journal, FENCE) is None, 'FileMove package maintenance is pending')
+                    only_main(connection, pidfd, main)
+                    respond(connection, record_source_done(journal, done[1].decode(), done[2].decode()))
+                return
+            move = MOVE_HEADER.fullmatch(line)
+            if move is not None:
+                job, overwrite, name, size, source_proof = move.groups()
+                request = parse_header(b'PUBLISH1 %s MOVE %s %s %s\n' % (job, overwrite, name, size))
+                source_proof = source_proof.decode()
+            else:
+                request = parse_header(line)
+                require(request['operation'] == 'COPY', 'protected MOVE requires durable original source evidence')
+                source_proof = None
+            approval = approval_for(request)
             name = approval['destination']
             job = approval['job']
             with (descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal),
                   descriptor(open_directory(DESTINATIONS)) as files):
                 require(read_record(journal, FENCE) is None, 'FileMove package maintenance is pending')
-                prior = outcome(journal, approval)
+                prior = operation_outcome(journal, approval)
                 if prior:
-                    respond(connection, prior)
+                    respond(connection, 'UNKNOWN' if prior == 'DESTINATION_APPLIED_SOURCE_PENDING' else prior)
                     return
+                check_pending_destination(journal, approval)
                 check_destination(files, name, approval['overwrite'])
                 temporary = '.filemove-' + secrets.token_hex(16)
                 try:
@@ -314,7 +426,7 @@ def process(connection, source):
                     only_main(connection, pidfd, main)
                     check_destination(files, name, approval['overwrite'])
                     dispatch_claimed = True
-                    publish_reviewed(files, journal, temporary, approval)
+                    publish_reviewed(files, journal, temporary, approval, source_proof)
                 finally:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(temporary, dir_fd=files)
@@ -350,7 +462,7 @@ def operation_lock(directory):
 
 def prepare():
     require(os.getuid() == os.geteuid() == 0, 'FileMove packaging requires local Root')
-    policies = ((DESTINATIONS, 0o755), (APPROVALS, 0o700), (JOURNAL, 0o700),
+    policies = ((DESTINATIONS, 0o755), (APPROVALS, 0o700), (JOURNAL, 0o700), (SOURCE_RECEIPTS, 0o755),
                 (Path('/opt/eclipse/kura-filemove-socket'), 0o755))
     with descriptor(open_directory(Path('/opt/eclipse'))) as parent:
         for path, mode in policies:
@@ -383,12 +495,13 @@ def check_settled(directory):
     jobs = set()
     for filename in os.listdir(directory):
         job, separator, suffix = filename.partition('.')
-        if separator and suffix in ('claim', 'publication', 'result'):
+        if separator and suffix in ('claim', 'publication', 'result', 'source', 'source-done'):
             jobs.add(job)
     for job in sorted(jobs):
         approval = original_approval(job)
-        require(outcome(directory, approval) == 'ALREADY_APPLIED',
-                f'original FileMove job {job} is UNKNOWN; keep the installed package and records')
+        result = operation_outcome(directory, approval)
+        require(result == 'ALREADY_APPLIED',
+                f'original FileMove job {job} is {result or "UNKNOWN"}; keep the installed package and records')
 
 
 def systemctl(*args, check=True):
@@ -464,6 +577,42 @@ def finish_maintenance(initial=False, abort=False):
             os.fsync(journal)
 
 
+def owner_completion(job):
+    user = pwd.getpwnam('kurad')
+    with descriptor(open_directory(Path('/opt/eclipse'))) as base:
+        locator = os.stat('kura', dir_fd=base, follow_symlinks=False)
+        require(locator.st_uid == 0, 'installed Core path owner differs')
+        if stat.S_ISLNK(locator.st_mode):
+            resolved = Path(os.readlink('kura', dir_fd=base))
+            require(resolved.parent == Path('/opt/eclipse'), 'installed Core path differs')
+            leaf = resolved.name
+        else:
+            leaf = 'kura'
+        with (descriptor(os.open(leaf, OPEN_DIR, dir_fd=base)) as home,
+              descriptor(os.open('data', OPEN_DIR, dir_fd=home)) as data,
+              descriptor(os.open('filemove-source', OPEN_DIR, dir_fd=data)) as sources):
+            package = os.fstat(home)
+            require(package.st_uid == 0 and not package.st_mode & 0o022, 'installed Core parent differs')
+            state = os.fstat(sources)
+            require(state.st_uid == user.pw_uid and stat.S_IMODE(state.st_mode) == 0o700,
+                    'original MOVE source store owner differs')
+
+            def owned_document(name, limit):
+                with os.fdopen(os.open(job + name, OPEN_FILE, dir_fd=sources), 'rb') as stream:
+                    inode = os.fstat(stream.fileno())
+                    require(stat.S_ISREG(inode.st_mode) and inode.st_uid == user.pw_uid and inode.st_nlink == 1
+                            and stat.S_IMODE(inode.st_mode) == 0o600, 'original MOVE source document owner differs')
+                    raw = stream.read(limit + 1)
+                    require(len(raw) <= limit, 'original MOVE source document exceeds its limit')
+                    return raw
+
+            proof = hashlib.sha256(owned_document('.intent', 8192)).hexdigest()
+            expected = ('MOVE-SOURCE1\n' + job + '\n' + proof + '\n').encode('ascii')
+            require(owned_document('.unlinking', 512) == expected and owned_document('.done', 512) == expected,
+                    'original MOVE source has no durable completion')
+            return proof
+
+
 def admin(args):
     require(os.getuid() == os.geteuid() == 0, 'FileMove approval and readback require local Root')
     action, job = args[:2]
@@ -477,15 +626,19 @@ def admin(args):
     elif action == 'status' and len(args) == 2:
         with descriptor(open_directory(JOURNAL)) as journal:
             approval = original_approval(job)
-            print(outcome(journal, approval) or 'NOT_DISPATCHED')
+            print(operation_outcome(journal, approval) or 'NOT_DISPATCHED')
     elif action == 'reconcile' and len(args) == 2:
         print(reconcile(job))
+    elif action == 'ack-source' and len(args) == 2:
+        original_approval(job)
+        with descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal):
+            print(record_source_done(journal, job, owner_completion(job)))
     elif action == 'quiesce' and len(args) == 2:
         begin_maintenance(job)
     elif action == 'configured' and len(args) == 2 and job in ('fresh', 'upgrade', 'abort'):
         finish_maintenance(initial=job == 'fresh', abort=job == 'abort')
     else:
-        raise Refused('expected authorize JOB COPY|MOVE OVERWRITE NAME SIZE SHA256, status JOB, or reconcile JOB')
+        raise Refused('expected authorize JOB COPY|MOVE OVERWRITE NAME SIZE SHA256, status JOB, reconcile JOB, or ack-source JOB')
 
 
 if __name__ == '__main__':

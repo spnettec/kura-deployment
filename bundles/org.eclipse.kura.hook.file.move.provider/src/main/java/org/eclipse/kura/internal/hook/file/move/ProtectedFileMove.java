@@ -18,9 +18,7 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -56,13 +54,24 @@ final class ProtectedFileMove {
             throw new IOException("Protected FileMove requires an identifiable, bounded regular download");
         }
         verifySocket();
-        String header = "%s %d %s %d %s %d\n".formatted("PUBLISH1", request.getJobId(), options.getMode(),
-                options.shouldOverwrite() ? 1 : 0, normalized.getFileName(), before.size());
-        publish(source, header, before.size());
-        if (options.getMode() == Mode.MOVE) {
-            try {
-                removeOriginal(source, before);
-            } catch (IOException e) {
+        long job = request.getJobId();
+        int overwrite = options.shouldOverwrite() ? 1 : 0;
+        if (options.getMode() == Mode.COPY) {
+            String header = "PUBLISH1 %d COPY %d %s %d\n".formatted(job, overwrite, normalized.getFileName(),
+                    before.size());
+            publish(source, header, before.size());
+        } else {
+            try (var move = ProtectedFileMoveSource.begin(job, source, before.size())) {
+                String header = "MOVE2 %d %d %s %d %s\n".formatted(job, overwrite, normalized.getFileName(),
+                        before.size(), move.proof());
+                publish(move.source(), header, before.size());
+                try {
+                    move.finish();
+                    acknowledge(job, move.proof());
+                } catch (IOException e) {
+                    throw new DeploymentHookOutcomeUncertainException(e);
+                }
+            } catch (ProtectedFileMoveSource.OriginalMoveExistsException e) {
                 throw new DeploymentHookOutcomeUncertainException(e);
             }
         }
@@ -88,14 +97,7 @@ final class ProtectedFileMove {
         boolean transferStarted = false;
         try (var selector = Selector.open(); var channel = SocketChannel.open(StandardProtocolFamily.UNIX);
                 var sourceFile = FileChannel.open(source, READ, NOFOLLOW_LINKS)) {
-            channel.configureBlocking(false);
-            channel.register(selector, 0);
-            if (!channel.connect(UnixDomainSocketAddress.of(SOCKET))) {
-                long deadline = System.nanoTime() + IO_TIMEOUT;
-                do {
-                    await(channel, selector, SelectionKey.OP_CONNECT, deadline);
-                } while (!channel.finishConnect());
-            }
+            connect(channel, selector);
             write(channel, selector, ByteBuffer.wrap(header.getBytes(StandardCharsets.US_ASCII)));
             String admitted = readReply(channel, selector);
             if ("UNKNOWN".equals(admitted)) {
@@ -133,6 +135,31 @@ final class ProtectedFileMove {
                 throw new DeploymentHookOutcomeUncertainException(e);
             }
             throw e;
+        }
+    }
+
+    private static void acknowledge(long job, String proof) throws IOException {
+        verifySocket();
+        try (var selector = Selector.open(); var channel = SocketChannel.open(StandardProtocolFamily.UNIX)) {
+            connect(channel, selector);
+            write(channel, selector, ByteBuffer.wrap(("SOURCE_DONE1 " + job + " " + proof + "\n")
+                    .getBytes(StandardCharsets.US_ASCII)));
+            channel.shutdownOutput();
+            String response = readReply(channel, selector);
+            if (!"MOVE_COMPLETED".equals(response)) {
+                throw new IOException("Protected MOVE source acknowledgement returned " + response);
+            }
+        }
+    }
+
+    private static void connect(SocketChannel channel, Selector selector) throws IOException {
+        channel.configureBlocking(false);
+        channel.register(selector, 0);
+        if (!channel.connect(UnixDomainSocketAddress.of(SOCKET))) {
+            long deadline = System.nanoTime() + IO_TIMEOUT;
+            do {
+                await(channel, selector, SelectionKey.OP_CONNECT, deadline);
+            } while (!channel.finishConnect());
         }
     }
 
@@ -176,33 +203,4 @@ final class ProtectedFileMove {
         selector.selectedKeys().clear();
     }
 
-    private static boolean original(Path source, BasicFileAttributes expected) throws IOException {
-        var actual = Files.readAttributes(source, BasicFileAttributes.class, NOFOLLOW_LINKS);
-        return actual.isRegularFile() && Objects.equals(expected.fileKey(), actual.fileKey())
-                && expected.size() == actual.size() && expected.lastModifiedTime().equals(actual.lastModifiedTime());
-    }
-
-    private static void removeOriginal(Path source, BasicFileAttributes expected) throws IOException {
-        if (!original(source, expected)) {
-            throw new IOException("Protected FileMove committed; the original source changed before removal");
-        }
-        Path recovery = Files.createTempDirectory(source.getParent(), ".kura-filemove-");
-        Path held = recovery.resolve("source");
-        try {
-            Files.move(source, held, StandardCopyOption.ATOMIC_MOVE);
-            if (!original(held, expected)) {
-                Files.createLink(source, held);
-                Files.delete(held);
-                throw new IOException("Protected FileMove committed; a different source was preserved");
-            }
-            Files.delete(held);
-            try (var directory = FileChannel.open(source.getParent(), READ)) {
-                directory.force(true);
-            }
-        } finally {
-            if (Files.notExists(held, NOFOLLOW_LINKS)) {
-                Files.delete(recovery);
-            }
-        }
-    }
 }
