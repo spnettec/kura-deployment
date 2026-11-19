@@ -28,6 +28,8 @@ import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -218,6 +220,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     @Override
     public void installDeploymentPackageAsync(String url) throws Exception {
+        enqueueInstall(url, false);
+    }
+
+    void enqueueInstall(String url, boolean preserveRegisteredArchive) throws Exception {
         synchronized (this.instPackageUrls) {
             if (this.instPackageUrls.contains(url)) {
                 throw new Exception("Element already exists");
@@ -229,7 +235,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             this.executor.submit(() -> {
                 try {
                     logger.info("About to install package at URL {}", url);
-                    execInstall(url);
+                    execInstall(url, preserveRegisteredArchive);
                 } catch (final Exception e) {
                     logger.error("Unexpected exception installing {}", url, e);
                 }
@@ -403,11 +409,11 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         }
     }
 
-    private void execInstall(String url) {
+    private void execInstall(String url, boolean preserveRegisteredArchive) {
         DeploymentPackage dp = null;
         Exception ex = null;
         try {
-            dp = installDeploymentPackageInternal(url);
+            dp = installDeploymentPackageInternal(url, preserveRegisteredArchive);
         } catch (Exception e) {
             ex = e;
             logger.error("Exception installing package at URL {}", url, e);
@@ -500,7 +506,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
                 }
 
                 logger.info("Deploying package name {} at URI {}", packageName, packageUri);
-                installDeploymentPackageAsync(packageUri);
+                enqueueInstall(packageUri, true);
             } catch (Exception e) {
                 logger.error("Error installing package {}", packageName, e);
             }
@@ -522,7 +528,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         return deployedPackages;
     }
 
-    private DeploymentPackage installDeploymentPackageInternal(String urlSpec)
+    private DeploymentPackage installDeploymentPackageInternal(String urlSpec, boolean preserveRegisteredArchive)
             throws DeploymentException, IOException, GeneralSecurityException, URISyntaxException {
         URL url = new URI(urlSpec).toURL();
         File dpFile = null;
@@ -542,13 +548,17 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             String dpPersistentFilePath = this.packagesPath + File.separator + dpFsName;
             dpPersistentFile = new File(dpPersistentFilePath);
 
-            // Now we need to copy the deployment package file to the Kura
-            // packages directory unless it's already there.
+            // Startup archives may belong to a read-only distribution. Keep the source
+            // valid until the registry points to the published archive.
             if (!dpFile.getCanonicalPath().equals(dpPersistentFile.getCanonicalPath())) {
                 logger.debug("dpFile.getCanonicalPath(): {}", dpFile.getCanonicalPath());
                 logger.debug("dpPersistentFile.getCanonicalPath(): {}", dpPersistentFile.getCanonicalPath());
-                Files.deleteIfExists(dpPersistentFile.toPath());
-                FileUtils.moveFile(dpFile, dpPersistentFile);
+                if (preserveRegisteredArchive) {
+                    publishRegisteredArchive(dpFile.toPath(), dpPersistentFile.toPath());
+                } else {
+                    Files.deleteIfExists(dpPersistentFile.toPath());
+                    FileUtils.moveFile(dpFile, dpPersistentFile);
+                }
             }
 
             addPackageToConfFile(dp.getName(), "file:" + dpPersistentFilePath);
@@ -562,6 +572,19 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         }
 
         return dp;
+    }
+
+    private void publishRegisteredArchive(Path source, Path destination) throws IOException {
+        Path staged = Files.createTempFile(destination.getParent(), ".registered-dp-", ".tmp");
+        try {
+            try (FileOutputStream out = new FileOutputStream(staged.toFile())) {
+                Files.copy(source, out);
+                out.getFD().sync();
+            }
+            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(staged);
+        }
     }
 
     private File getFileFromRemote(URL url) throws GeneralSecurityException, IOException, URISyntaxException {

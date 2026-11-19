@@ -68,6 +68,7 @@ import org.bouncycastle.asn1.x500.X500Name;
 import org.eclipse.kura.core.testutil.TestUtil;
 import org.eclipse.kura.core.testutil.pki.TestCA.CertificateCreationOptions;
 import org.eclipse.kura.core.testutil.pki.TestCA;
+import org.eclipse.kura.deployment.agent.DeploymentAgentService;
 import org.eclipse.kura.deployment.agent.MarketplacePackageDescriptor;
 import org.eclipse.kura.ssl.SslManagerService;
 import org.eclipse.kura.system.SystemService;
@@ -257,7 +258,8 @@ public class DeploymentAgentTest {
         DeploymentAgent svc = new DeploymentAgent() {
 
             @Override
-            public void installDeploymentPackageAsync(String url) throws Exception {
+            void enqueueInstall(String url, boolean preserveRegisteredArchive) throws Exception {
+                assertTrue(preserveRegisteredArchive);
                 paths.add(url);
                 invoked.incrementAndGet();
 
@@ -290,7 +292,8 @@ public class DeploymentAgentTest {
         DeploymentAgent svc = new DeploymentAgent() {
 
             @Override
-            public void installDeploymentPackageAsync(String url) throws Exception {
+            void enqueueInstall(String url, boolean preserveRegisteredArchive) {
+                assertTrue(preserveRegisteredArchive);
                 paths.add(url);
                 invoked.incrementAndGet();
             }
@@ -313,8 +316,6 @@ public class DeploymentAgentTest {
 
     @Test
     public void testInstallDeploymentPackageInternal() throws Throwable {
-        // test installation of packages stored in the configuration file
-
         DeploymentPackage dp = mock(DeploymentPackage.class);
         when(dp.getName()).thenReturn(DP_NAME);
         when(dp.getVersion()).thenReturn(new Version(VERSION_1_0_0));
@@ -336,7 +337,7 @@ public class DeploymentAgentTest {
         String url = f.toURI().toString();
         f.createNewFile();
 
-        TestUtil.invokePrivate(svc, "installDeploymentPackageInternal", url);
+        TestUtil.invokePrivate(svc, "installDeploymentPackageInternal", url, false);
 
         verify(daMock, times(1)).installDeploymentPackage(any());
 
@@ -348,6 +349,45 @@ public class DeploymentAgentTest {
         assertEquals("file:" + installed, persisted.getProperty(DP_NAME));
         assertTrue(Files.exists(installed), "DP file should have been moved");
         assertFalse(f.exists());
+    }
+
+    @Test
+    void startupKeepsDistributionArchiveAndRegistersPersistedCopy() throws Exception {
+        Path source = Files.createDirectory(this.directory.resolve("distribution")).resolve("bundled.dp");
+        Files.writeString(source, "package from distribution");
+        Path packages = Files.createDirectory(this.directory.resolve("packages"));
+        Path configuration = packages.resolve("dpa.properties");
+        Files.writeString(configuration, DP_NAME + "=" + source.toUri() + "\n");
+        System.setProperty(DPA_CONF_PATH_PROPNAME, configuration.toString());
+
+        SystemService system = mock(SystemService.class);
+        Properties settings = new Properties();
+        settings.setProperty("kura.packages", packages.toString());
+        when(system.getProperties()).thenReturn(settings);
+        this.deploymentAgent.setSystemService(system);
+
+        DeploymentPackage deployment = mock(DeploymentPackage.class);
+        when(deployment.getName()).thenReturn(DP_NAME);
+        when(deployment.getVersion()).thenReturn(new Version(VERSION_1_0_0));
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        when(admin.installDeploymentPackage(any())).thenReturn(deployment);
+        this.deploymentAgent.setDeploymentAdmin(admin);
+
+        EventAdmin eventAdmin = mock(EventAdmin.class);
+        CompletableFuture<Event> received = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            received.complete(invocation.getArgument(0));
+            return null;
+        }).when(eventAdmin).postEvent(any(Event.class));
+        this.deploymentAgent.setEventAdmin(eventAdmin);
+        this.deploymentAgent.activate();
+
+        Event event = received.get(5, TimeUnit.SECONDS);
+        assertEquals(Boolean.TRUE, event.getProperty(DeploymentAgentService.EVENT_SUCCESSFUL));
+        Path installed = packages.resolve(DP_NAME + "_" + VERSION_1_0_0 + ".dp");
+        assertEquals("package from distribution", Files.readString(source));
+        assertEquals(-1, Files.mismatch(source, installed));
+        assertEquals("file:" + installed, this.deploymentAgent.readDeployedPackages().getProperty(DP_NAME));
     }
 
     @Test

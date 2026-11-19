@@ -88,7 +88,7 @@ class FetchRemoteDeploymentPackageTest {
     void removesTempFileWhenInstallationOfDownloadedPackageFails() throws Exception {
         failingDeploymentAdmin();
         assertThrows(DeploymentException.class,
-                () -> invoke("installDeploymentPackageInternal", String.class, this.remote.toString()));
+                () -> install(this.remote.toString()));
         assertNoRemoteFiles();
     }
 
@@ -98,7 +98,7 @@ class FetchRemoteDeploymentPackageTest {
         Files.writeString(local, "local deployment package");
         failingDeploymentAdmin();
         assertThrows(DeploymentException.class,
-                () -> invoke("installDeploymentPackageInternal", String.class, local.toUri().toString()));
+                () -> install(local.toUri().toString()));
         assertTrue(Files.exists(local));
         assertEquals("local deployment package", Files.readString(local));
     }
@@ -116,6 +116,17 @@ class FetchRemoteDeploymentPackageTest {
         catch (InvocationTargetException failure) { throw failure.getCause(); }
     }
 
+    private void install(String url) throws Throwable {
+        var method = DeploymentAgent.class.getDeclaredMethod("installDeploymentPackageInternal", String.class,
+                boolean.class);
+        method.setAccessible(true);
+        try {
+            method.invoke(this.agent, url, false);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
     private void assertNoRemoteFiles() throws IOException {
         try (var files = Files.list(this.directory)) { assertEquals(0, files.count()); }
     }
@@ -130,7 +141,7 @@ class FetchRemoteDeploymentPackageTest {
         DeploymentAdmin admin = mock(DeploymentAdmin.class);
         this.agent.setDeploymentAdmin(admin);
         assertThrows(IOException.class,
-                () -> invoke("installDeploymentPackageInternal", String.class, this.remote.toString()));
+                () -> install(this.remote.toString()));
         verify(admin, never()).installDeploymentPackage(any());
         assertNoRemoteFiles();
     }
