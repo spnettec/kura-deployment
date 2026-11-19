@@ -28,6 +28,7 @@ import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
 import org.eclipse.kura.core.deployment.hook.DeploymentHookManager;
 import org.eclipse.kura.deployment.hook.DeploymentHook;
 import org.eclipse.kura.deployment.hook.RequestContext;
+import org.eclipse.kura.core.deployment.hook.DeploymentRequestContext;
 import org.eclipse.kura.message.KuraPayload;
 import org.eclipse.kura.message.KuraRequestPayload;
 
@@ -168,8 +169,8 @@ public class DeploymentPackageInstallOptions extends DeploymentPackageOptions {
         if (metric != null) {
             setRequestType((String) metric);
             setDeploymentHook(hookManager.getHook(this.requestType));
-            setHookRequestContext(new RequestContext(DownloadFileUtilities.getDpDownloadFile(this).getAbsolutePath(),
-                    this.requestType));
+            setHookRequestContext(new DeploymentRequestContext(DownloadFileUtilities.getDpDownloadFile(this).getAbsolutePath(),
+                    this.requestType, getJobId()));
         } else {
             setDeploymentHook(null);
         }

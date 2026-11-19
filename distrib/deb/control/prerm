@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: EPL-2.0
+
+set -eu
+if [ -d /run/systemd/system ]; then
+    case "$1" in
+        remove|deconfigure)
+            systemctl disable --now kura-filemove.socket
+            systemctl stop kura-filemove.service
+            ;;
+        upgrade)
+            systemctl stop kura-filemove.socket kura-filemove.service
+            ;;
+    esac
+fi

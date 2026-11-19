@@ -47,5 +47,13 @@ if test -f /tmp/install_error; then
     exit 1
 fi
 
+if ! /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py prepare; then
+    echo "Kura protected FileMove preparation failed."
+    exit 1
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload && systemctl enable --now kura-filemove.socket || exit 1
+fi
+
 echo "Kura Deployment addon installation completed."
 exit 0

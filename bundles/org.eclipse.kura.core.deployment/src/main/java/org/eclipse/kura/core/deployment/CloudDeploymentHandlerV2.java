@@ -43,8 +43,10 @@ import org.eclipse.kura.core.deployment.download.DownloadCountingOutputStream;
 import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
 import org.eclipse.kura.core.deployment.download.impl.DownloadImpl;
 import org.eclipse.kura.core.deployment.hook.DeploymentHookManager;
+import org.eclipse.kura.core.deployment.hook.DeploymentHookOutcomeUncertainException;
 import org.eclipse.kura.core.deployment.install.DeploymentPackageInstallOptions;
 import org.eclipse.kura.core.deployment.install.InstallImpl;
+import org.eclipse.kura.core.deployment.install.KuraInstallPayload;
 import org.eclipse.kura.core.deployment.uninstall.DeploymentPackageUninstallOptions;
 import org.eclipse.kura.core.deployment.uninstall.UninstallImpl;
 import org.eclipse.kura.core.inventory.resources.SystemBundle;
@@ -686,6 +688,11 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
                         CloudDeploymentHandlerV2.this.isInstalling = false;
                     }
                 });
+            } catch (DeploymentHookOutcomeUncertainException e) {
+                var response = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
+                response.addMetric(KuraInstallPayload.METRIC_INSTALL_STATUS, InstallStatus.UNKNOWN.getStatusString());
+                response.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, options.getJobId());
+                return response;
             } catch (Exception e) {
                 throw new KuraException(KuraErrorCode.BAD_REQUEST);
             }

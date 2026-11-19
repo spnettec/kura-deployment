@@ -36,6 +36,7 @@ import org.eclipse.kura.core.deployment.download.DownloadFactory;
 import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
 import org.eclipse.kura.core.deployment.download.DownloadOptions;
 import org.eclipse.kura.core.deployment.download.SystemUpdatePublication;
+import org.eclipse.kura.core.deployment.hook.DeploymentHookOutcomeUncertainException;
 import org.eclipse.kura.core.deployment.progress.ProgressEvent;
 import org.eclipse.kura.core.deployment.progress.ProgressListener;
 import org.eclipse.kura.core.deployment.util.HashUtil;
@@ -356,7 +357,9 @@ public class DownloadImpl implements ProgressListener {
         notify.setTimestamp(new Date());
         notify.setTransferSize(0);
         notify.setTransferProgress(0);
-        notify.setTransferStatus(DownloadStatus.FAILED.getStatusString());
+        DownloadStatus status = e instanceof DeploymentHookOutcomeUncertainException ? DownloadStatus.UNKNOWN
+                : DownloadStatus.FAILED;
+        notify.setTransferStatus(status.getStatusString());
         notify.setJobId(this.options.getJobId());
         notify.setErrorMessage(e == null ? "Error during download process and verification!" : e.getMessage()); // message
                                                                                                                 // to
