@@ -16,14 +16,8 @@ case "$1" in
         STATUS=install
         ;;
 
-    abort-remove)
-        echo "Uninstallation failed."
-        exit 1
-        ;;
-
-    abort-upgrade)
-        echo "Upgrade failed."
-        exit 1
+    abort-remove|abort-upgrade|abort-deconfigure)
+        exec /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py configured abort
         ;;
 
     *)
@@ -51,9 +45,12 @@ if ! /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py prepare; then
     echo "Kura protected FileMove preparation failed."
     exit 1
 fi
-if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload && systemctl enable --now kura-filemove.socket || exit 1
+if [ -n "${2-}" ]; then
+    activation=upgrade
+else
+    activation=fresh
 fi
+/usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py configured "$activation" || exit 1
 
 echo "Kura Deployment addon installation completed."
 exit 0

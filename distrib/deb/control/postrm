@@ -101,3 +101,8 @@ then
     echo "Kura deployment registry removal failed."
     exit 1
 fi
+
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || exit 1
+fi

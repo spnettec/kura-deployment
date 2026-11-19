@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: EPL-2.0
+
+set -eu
+# During the first transition, the older prerm can stop the actor but cannot
+# bypass this original-result check before unpacking any replacement files.
+if [ "$1" = upgrade ] && [ -f /usr/libexec/kura-filemove/broker.py ]; then
+    for claim in /opt/eclipse/kura-filemove-state/*.claim; do
+        [ -e "$claim" ] || [ -L "$claim" ] || continue
+        job=${claim##*/}
+        job=${job%.claim}
+        result=$(/usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py status "$job")
+        if [ "$result" != ALREADY_APPLIED ]; then
+            printf '%s\n' "Original FileMove job $job is unresolved; keep the installed package and records." >&2
+            exit 1
+        fi
+    done
+fi

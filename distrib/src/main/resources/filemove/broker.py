@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: EPL-2.0
 
 import contextlib
+import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -25,12 +27,22 @@ MAX_RECORD = 2048
 PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
 MAIN_UNIT = 'kura.service'
 MAIN_CGROUP = '/system.slice/' + MAIN_UNIT
+FILEMOVE_SOCKET = 'kura-filemove.socket'
+FILEMOVE_SERVICE = 'kura-filemove.service'
+MANAGER = Path('/run/systemd/system')
+FENCE = '.maintenance.json'
+LOCK = '.maintenance.lock'
 OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 SYSTEMCTL = ('/usr/bin/systemctl', '--system', '--no-ask-password', 'show', '--all',
              '--property=MainPID,ControlGroup,InvocationID,ActiveState', MAIN_UNIT)
 HEADER = re.compile(rb'PUBLISH1 (-?(?:0|[1-9][0-9]{0,18})) (COPY|MOVE) ([01]) '
                     rb'([A-Za-z0-9][A-Za-z0-9._-]{0,127}) ([0-9]{1,8})\n')
+JOB = re.compile(r'-?(0|[1-9][0-9]{0,18})')
+TEMPORARY = re.compile(r'\.filemove-[0-9a-f]{32}')
+RENAME_NOREPLACE = ctypes.CDLL(None, use_errno=True).renameat2
+RENAME_NOREPLACE.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+RENAME_NOREPLACE.restype = ctypes.c_int
 
 
 class Refused(Exception):
@@ -83,7 +95,9 @@ def read_record(directory, name):
         require(safe_file(os.fstat(stream.fileno())), 'untrusted protected FileMove record')
         raw = stream.read(MAX_RECORD + 1)
         require(len(raw) <= MAX_RECORD, 'oversized protected FileMove record')
-        return json.loads(raw)
+        value = json.loads(raw)
+        require(isinstance(value, dict), 'invalid protected FileMove record')
+        return value
 
 
 def record_bytes(value):
@@ -91,12 +105,20 @@ def record_bytes(value):
 
 
 def write_record(directory, name, value):
-    with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                           0o600, dir_fd=directory), 'wb') as stream:
-        stream.write(record_bytes(value))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.fsync(directory)
+    temporary = '.record-' + secrets.token_hex(16)
+    try:
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                               0o600, dir_fd=directory), 'wb') as stream:
+            stream.write(record_bytes(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if RENAME_NOREPLACE(directory, os.fsencode(temporary), directory, os.fsencode(name), 1) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), name)
+        os.fsync(directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
 
 
 def root_identity():
@@ -128,6 +150,16 @@ def approval_for(request):
     require(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest), 'invalid reviewed file digest')
     require(approval == dict(request, schema=1, root=root_identity(), sha256=digest), 'approval binding differs')
     return approval
+
+
+def original_approval(job):
+    require(JOB.fullmatch(job) and str(int(job)) == job and -(2 ** 63) <= int(job) < 2 ** 63,
+            'invalid original job')
+    with descriptor(open_directory(APPROVALS)) as approvals:
+        original = read_record(approvals, job + '.json')
+    require(original is not None and original.get('job') == job and original.get('root') == root_identity(),
+            'original local approval is absent')
+    return original
 
 
 def manager_main():
@@ -196,6 +228,64 @@ def receive_file(stream, directory, temporary, approval):
         os.fsync(output.fileno())
 
 
+def publish_reviewed(files, journal, temporary, approval):
+    name = approval['destination']
+    job = approval['job']
+    staged = os.stat(temporary, dir_fd=files, follow_symlinks=False)
+    require(safe_file(staged) and stat.S_IMODE(staged.st_mode) == 0o644 and staged.st_size == approval['size'],
+            'reviewed stage identity differs')
+    os.fsync(files)
+    write_record(journal, job + '.claim', approval)
+    write_record(journal, job + '.publication',
+                 dict(schema=1, approval=approval, stage=temporary, device=staged.st_dev, inode=staged.st_ino))
+    if approval['overwrite']:
+        os.replace(temporary, name, src_dir_fd=files, dst_dir_fd=files)
+    else:
+        os.link(temporary, name, src_dir_fd=files, dst_dir_fd=files, follow_symlinks=False)
+        os.unlink(temporary, dir_fd=files)
+    os.fsync(files)
+    write_record(journal, job + '.result', dict(approval, outcome='APPLIED'))
+
+
+def same_reviewed_file(inode, original):
+    return (stat.S_ISREG(inode.st_mode) and inode.st_uid == inode.st_gid == 0
+            and stat.S_IMODE(inode.st_mode) == 0o644 and inode.st_size == original['approval']['size']
+            and (inode.st_dev, inode.st_ino) == (original['device'], original['inode']))
+
+
+def reconcile(job):
+    with (descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal),
+          descriptor(open_directory(DESTINATIONS)) as files):
+        approval = original_approval(job)
+        prior = outcome(journal, approval)
+        if prior != 'UNKNOWN':
+            return prior or 'NOT_DISPATCHED'
+        original = read_record(journal, job + '.publication')
+        if original is None:
+            return 'UNKNOWN'
+        require(set(original) == {'schema', 'approval', 'stage', 'device', 'inode'} and original['schema'] == 1
+                and original['approval'] == approval and TEMPORARY.fullmatch(original['stage']),
+                'original publication evidence differs')
+        try:
+            fd = os.open(approval['destination'], OPEN_FILE, dir_fd=files)
+        except FileNotFoundError:
+            return 'UNKNOWN'
+        with os.fdopen(fd, 'rb') as stream:
+            inode = os.fstat(stream.fileno())
+            if not same_reviewed_file(inode, original) or not 1 <= inode.st_nlink <= 2:
+                return 'UNKNOWN'
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != approval['sha256']:
+                return 'UNKNOWN'
+            if inode.st_nlink == 2:
+                require(not approval['overwrite'], 'unexpected link to an overwritten target')
+                stage = os.stat(original['stage'], dir_fd=files, follow_symlinks=False)
+                require(same_reviewed_file(stage, original) and stage.st_nlink == 2, 'original stage link differs')
+                os.unlink(original['stage'], dir_fd=files)
+        os.fsync(files)
+        write_record(journal, job + '.result', dict(approval, outcome='APPLIED'))
+        return 'RECOVERED'
+
+
 def respond(connection, status):
     connection.sendall(status.encode() + b'\n')
 
@@ -209,7 +299,9 @@ def process(connection, source):
             approval = approval_for(parse_header(source.readline(256)))
             name = approval['destination']
             job = approval['job']
-            with descriptor(open_directory(JOURNAL)) as journal, descriptor(open_directory(DESTINATIONS)) as files:
+            with (descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal),
+                  descriptor(open_directory(DESTINATIONS)) as files):
+                require(read_record(journal, FENCE) is None, 'FileMove package maintenance is pending')
                 prior = outcome(journal, approval)
                 if prior:
                     respond(connection, prior)
@@ -222,14 +314,7 @@ def process(connection, source):
                     only_main(connection, pidfd, main)
                     check_destination(files, name, approval['overwrite'])
                     dispatch_claimed = True
-                    write_record(journal, job + '.claim', approval)
-                    if approval['overwrite']:
-                        os.replace(temporary, name, src_dir_fd=files, dst_dir_fd=files)
-                    else:
-                        os.link(temporary, name, src_dir_fd=files, dst_dir_fd=files, follow_symlinks=False)
-                        os.unlink(temporary, dir_fd=files)
-                    os.fsync(files)
-                    write_record(journal, job + '.result', dict(approval, outcome='APPLIED'))
+                    publish_reviewed(files, journal, temporary, approval)
                 finally:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(temporary, dir_fd=files)
@@ -251,6 +336,18 @@ def serve():
                 process(connection, source)
 
 
+@contextlib.contextmanager
+def operation_lock(directory):
+    with descriptor(os.open(LOCK, OPEN_FILE, dir_fd=directory)) as fd:
+        metadata = os.fstat(fd)
+        require(safe_file(metadata) and stat.S_IMODE(metadata.st_mode) == 0o600, 'untrusted FileMove lock')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused('protected FileMove is active') from None
+        yield
+
+
 def prepare():
     require(os.getuid() == os.geteuid() == 0, 'FileMove packaging requires local Root')
     policies = ((DESTINATIONS, 0o755), (APPROVALS, 0o700), (JOURNAL, 0o700),
@@ -270,6 +367,102 @@ def prepare():
                 require(stat.S_IMODE(os.fstat(current).st_mode) == mode, 'FileMove directory permissions differ')
         os.fsync(parent)
 
+    with descriptor(open_directory(JOURNAL)) as journal:
+        try:
+            lock = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=journal)
+        except FileExistsError:
+            pass
+        else:
+            with descriptor(lock) as fd:
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+            os.fsync(journal)
+
+
+def check_settled(directory):
+    jobs = set()
+    for filename in os.listdir(directory):
+        job, separator, suffix = filename.partition('.')
+        if separator and suffix in ('claim', 'publication', 'result'):
+            jobs.add(job)
+    for job in sorted(jobs):
+        approval = original_approval(job)
+        require(outcome(directory, approval) == 'ALREADY_APPLIED',
+                f'original FileMove job {job} is UNKNOWN; keep the installed package and records')
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(('/usr/bin/systemctl', '--system', '--no-ask-password', *args),
+                          check=check, stdout=subprocess.PIPE, timeout=70,
+                          env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}).stdout.decode('ascii').strip()
+
+
+def socket_state():
+    if not MANAGER.is_dir():
+        return 'offline', 'inactive'
+    enabled = systemctl('is-enabled', FILEMOVE_SOCKET, check=False)
+    active = systemctl('show', '--property=ActiveState', '--value', FILEMOVE_SOCKET)
+    require(enabled in ('enabled', 'disabled', 'masked') and active in ('active', 'inactive', 'failed'),
+            'FileMove socket state is unresolved')
+    require(enabled != 'masked' or active != 'active', 'FileMove socket is both active and masked')
+    return enabled, active
+
+
+def read_fence(journal):
+    value = read_record(journal, FENCE)
+    if value is not None:
+        require(set(value) == {'schema', 'root', 'action', 'enabled', 'active'} and value['schema'] == 1
+                and value['root'] == root_identity() and value['action'] in ('remove', 'upgrade', 'deconfigure')
+                and value['enabled'] in ('enabled', 'disabled', 'masked', 'offline')
+                and value['active'] in ('active', 'inactive', 'failed'), 'FileMove maintenance pairing differs')
+    return value
+
+
+def begin_maintenance(action):
+    require(action in ('remove', 'upgrade', 'deconfigure'), 'invalid FileMove maintenance action')
+    with descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal):
+        check_settled(journal)
+        fence = read_fence(journal)
+        if fence is None:
+            enabled, active = socket_state()
+            write_record(journal, FENCE, dict(schema=1, root=root_identity(), action=action, enabled=enabled,
+                                             active=active))
+        else:
+            require(fence['action'] == action, 'different original FileMove package action is pending')
+    if MANAGER.is_dir():
+        systemctl('stop', FILEMOVE_SOCKET, FILEMOVE_SERVICE)
+        if action == 'remove':
+            systemctl('disable', FILEMOVE_SOCKET)
+
+
+def finish_maintenance(initial=False, abort=False):
+    with descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal):
+        fence = read_fence(journal)
+        if fence is None and abort:
+            return
+        if MANAGER.is_dir():
+            systemctl('daemon-reload')
+            if fence is None:
+                if initial and systemctl('is-enabled', FILEMOVE_SOCKET, check=False) == 'disabled':
+                    systemctl('enable', '--now', FILEMOVE_SOCKET)
+                elif systemctl('is-enabled', FILEMOVE_SOCKET, check=False) == 'enabled':
+                    systemctl('start', FILEMOVE_SOCKET)
+            else:
+                desired = fence['enabled']
+                actual, active = socket_state()
+                if desired in ('enabled', 'disabled') and desired != actual:
+                    require(actual in ('enabled', 'disabled'), 'preserve the original FileMove socket mask')
+                    systemctl('enable' if desired == 'enabled' else 'disable', FILEMOVE_SOCKET)
+                elif desired == 'masked':
+                    require(actual == desired, 'original FileMove socket mask differs')
+                if desired != 'offline' and fence['active'] == 'active':
+                    systemctl('start', FILEMOVE_SOCKET)
+                elif active == 'active':
+                    systemctl('stop', FILEMOVE_SOCKET)
+        if fence is not None:
+            os.unlink(FENCE, dir_fd=journal)
+            os.fsync(journal)
+
 
 def admin(args):
     require(os.getuid() == os.geteuid() == 0, 'FileMove approval and readback require local Root')
@@ -281,14 +474,18 @@ def admin(args):
         with descriptor(open_directory(APPROVALS)) as approvals:
             write_record(approvals, job + '.json', dict(request, schema=1, root=root_identity(), sha256=digest))
         print('APPROVED')
-    elif action == 'status' and len(args) == 2 and re.fullmatch(r'-?(0|[1-9][0-9]{0,18})', job):
-        with descriptor(open_directory(APPROVALS)) as approvals, descriptor(open_directory(JOURNAL)) as journal:
-            approval = read_record(approvals, job + '.json')
-            require(isinstance(approval, dict) and approval.get('job') == job
-                    and approval.get('root') == root_identity(), 'original local approval is absent')
+    elif action == 'status' and len(args) == 2:
+        with descriptor(open_directory(JOURNAL)) as journal:
+            approval = original_approval(job)
             print(outcome(journal, approval) or 'NOT_DISPATCHED')
+    elif action == 'reconcile' and len(args) == 2:
+        print(reconcile(job))
+    elif action == 'quiesce' and len(args) == 2:
+        begin_maintenance(job)
+    elif action == 'configured' and len(args) == 2 and job in ('fresh', 'upgrade', 'abort'):
+        finish_maintenance(initial=job == 'fresh', abort=job == 'abort')
     else:
-        raise Refused('expected authorize JOB COPY|MOVE OVERWRITE NAME SIZE SHA256 or status JOB')
+        raise Refused('expected authorize JOB COPY|MOVE OVERWRITE NAME SIZE SHA256, status JOB, or reconcile JOB')
 
 
 if __name__ == '__main__':
@@ -301,6 +498,6 @@ if __name__ == '__main__':
             admin(sys.argv[1:])
         else:
             raise Refused('expected serve, authorize, or status')
-    except (OSError, Refused, ValueError) as error:
+    except (OSError, Refused, ValueError, subprocess.SubprocessError) as error:
         print(f'FileMove: {error}', file=sys.stderr)
         sys.exit(1)
