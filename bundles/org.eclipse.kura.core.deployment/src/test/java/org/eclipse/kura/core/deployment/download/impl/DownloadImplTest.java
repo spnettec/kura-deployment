@@ -19,13 +19,17 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 
 import org.eclipse.kura.KuraException;
@@ -33,9 +37,11 @@ import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.DownloadStatus;
 import org.eclipse.kura.core.deployment.download.DeploymentPackageDownloadOptions;
 import org.eclipse.kura.core.deployment.download.DownloadCountingOutputStream;
+import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
 import org.eclipse.kura.core.deployment.download.DownloadOptions;
 import org.eclipse.kura.core.deployment.progress.ProgressEvent;
 import org.eclipse.kura.core.testutil.TestUtil;
+import org.eclipse.kura.deployment.hook.DeploymentHook;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -48,6 +54,114 @@ public class DownloadImplTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void preservesPublishedArtifactAndSuppressesHookOnChecksumRejection() throws Exception {
+        Path published = Files.writeString(this.tempDir.resolve("name_version.dp"), "accepted before");
+        DeploymentPackageDownloadOptions options = stagingOptions();
+        options.setHash(checksum("expected"));
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        DownloadImpl download = stagedDownload(options, callback, "unexpected", "");
+
+        download.downloadDeploymentPackageInternal();
+
+        assertEquals("accepted before", Files.readString(published));
+        verify(options.getDeploymentHook(), times(0)).postDownload(any(), any());
+        verify(callback, times(0)).installDownloadedFile(any(), any());
+        verify(callback).publishMessage(any(), any(), any());
+        try (var entries = Files.list(this.tempDir)) {
+            assertEquals(1, entries.count());
+        }
+    }
+
+    @Test
+    void publishesVerifiedArtifactBeforeCallingTheHook() throws Exception {
+        Path published = Files.writeString(this.tempDir.resolve("name_version.dp"), "accepted before");
+        DeploymentPackageDownloadOptions options = stagingOptions();
+        options.setHash(checksum("accepted now"));
+        doAnswer(call -> {
+            assertEquals("accepted now", Files.readString(published));
+            return null;
+        }).when(options.getDeploymentHook()).postDownload(any(), any());
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        stagedDownload(options, callback, "accepted now", "").downloadDeploymentPackageInternal();
+        verify(options.getDeploymentHook()).postDownload(any(), any());
+        verify(callback).publishMessage(any(), any(), any());
+    }
+
+    @Test
+    void failedVerifierDoesNotDisplaceEitherExistingArtifact() throws Exception {
+        Path primary = Files.writeString(this.tempDir.resolve("name-version.sh"), "previous update");
+        Path verifier = Files.writeString(this.tempDir.resolve("name-version.sh_verifier.sh"), "previous verifier");
+        DeploymentPackageDownloadOptions options = stagingOptions();
+        options.setSystemUpdate(true);
+        options.setVerifierURI("verifier");
+        options.setHash(checksum("accepted content"));
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        DownloadImpl download = stagedDownload(options, callback, "accepted content", "rejected content");
+        download.setVerificationDirectory(this.tempDir.toString());
+
+        download.downloadDeploymentPackageInternal();
+
+        assertEquals("previous update", Files.readString(primary));
+        assertEquals("previous verifier", Files.readString(verifier));
+        verify(options.getDeploymentHook(), times(0)).postDownload(any(), any());
+        try (var entries = Files.list(this.tempDir)) {
+            assertEquals(2, entries.count());
+        }
+    }
+
+    @Test
+    void primaryAndVerifierRejectOutOfDirectoryNamesAndSymbolicLinkLeaves() throws Exception {
+        DeploymentPackageDownloadOptions options = stagingOptions();
+        options.setDpVersion("../outside");
+        assertThrows(IOException.class, () -> DownloadFileUtilities.getDpDownloadFile(options));
+        assertThrows(IOException.class, () -> DownloadFileUtilities.getVerifierFile(options, this.tempDir.toString()));
+        options.setDpVersion("version");
+        Path original = Files.writeString(this.tempDir.resolve("original"), "keep");
+        Files.createSymbolicLink(this.tempDir.resolve("name_version.dp"), original.getFileName());
+        assertThrows(IOException.class, () -> DownloadFileUtilities.deleteDownloadedFile(options));
+        assertEquals("keep", Files.readString(original));
+    }
+
+    private DeploymentPackageDownloadOptions stagingOptions() {
+        DeploymentPackageDownloadOptions options = new DeploymentPackageDownloadOptions("package", "name", "version");
+        options.setDownloadDirectory(this.tempDir.toString());
+        options.setDownloadForced(true);
+        options.setInstall(false);
+        options.setJobId(1234L);
+        options.setDeploymentHook(mock(DeploymentHook.class));
+        options.setHookProperties(Map.of());
+        return options;
+    }
+
+    private static DownloadImpl stagedDownload(DeploymentPackageDownloadOptions options,
+            CloudDeploymentHandlerV2 callback, String primary, String verifier) {
+        return new DownloadImpl(options, callback) {
+            @Override
+            protected DownloadCountingOutputStream getDownloadInstance(String protocol, DownloadOptions request) {
+                DownloadCountingOutputStream transport = mock(DownloadCountingOutputStream.class);
+                byte[] payload = ("verifier".equals(request.getDownloadURL()) ? verifier : primary)
+                        .getBytes(StandardCharsets.UTF_8);
+                try {
+                    doAnswer(call -> {
+                        request.getOut().write(payload);
+                        progressChanged(new ProgressEvent(this, options, payload.length, 100,
+                                DownloadStatus.COMPLETED.getStatusString(), request.getAlreadyDownloaded()));
+                        return null;
+                    }).when(transport).startWork();
+                } catch (KuraException e) {
+                    throw new IllegalStateException(e);
+                }
+                return transport;
+            }
+        };
+    }
+
+    private static String checksum(String text) throws Exception {
+        byte[] sha = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+        return "SHA-256:" + HexFormat.of().formatHex(sha);
+    }
 
     @Test
     public void testProgressChanged() {
@@ -227,146 +341,48 @@ public class DownloadImplTest {
     }
 
     @Test
-    public void testIncrementalDownloadFromURLWrongProtocol() throws Throwable {
-        String deployUri = "uri";
-        String dpName = "name";
-        String dpVersion = "version";
-        long jobId = 1234L;
-
-        DeploymentPackageDownloadOptions options = new DeploymentPackageDownloadOptions(deployUri, dpName, dpVersion);
-        options.setJobId(jobId);
-        options.setDownloadDirectory(this.tempDir.toString());
+    void rejectsUnsupportedTransportWithoutPublishingAFile() throws Exception {
+        DeploymentPackageDownloadOptions options = stagingOptions();
         options.setDownloadProtocol("ftp");
         CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        new DownloadImpl(options, callback).downloadDeploymentPackageInternal();
 
-        DownloadImpl di = new DownloadImpl(options, callback);
-
-        File dpFile = new File(this.tempDir.resolve("dpfile.dp").toString());
-        String url = "url";
-        int downloadIndex = 1;
-
-        assertThrows(NullPointerException.class,
-                () -> TestUtil.invokePrivate(di, "incrementalDownloadFromURL", dpFile, url, downloadIndex));
+        assertFalse(Files.exists(this.tempDir.resolve("name_version.dp")));
+        verify(options.getDeploymentHook(), times(0)).postDownload(any(), any());
+        verify(callback).publishMessage(any(), any(), any());
     }
 
     @Test
-    public void testIncrementalDownloadFromURLNullHashAlgorithm() throws Throwable {
-        String deployUri = "uri";
-        String dpName = "name";
-        String dpVersion = "version";
-        long jobId = 1234L;
+    void rejectsMalformedChecksumWithoutPublishingAFile() throws Exception {
+        assertRejectedChecksum("hash");
+    }
 
-        DeploymentPackageDownloadOptions options = new DeploymentPackageDownloadOptions(deployUri, dpName, dpVersion);
-        options.setJobId(jobId);
-        options.setDownloadDirectory(this.tempDir.toString());
-        options.setDownloadProtocol("HTTP");
-        options.setHash("hash");
+    @Test
+    void rejectsIncorrectChecksumWithoutPublishingAFile() throws Exception {
+        assertRejectedChecksum("MD5:hash");
+    }
+
+    private void assertRejectedChecksum(String checksum) throws Exception {
+        DeploymentPackageDownloadOptions options = stagingOptions();
+        options.setHash(checksum);
         CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        stagedDownload(options, callback, "", "").downloadDeploymentPackageInternal();
 
-        DownloadCountingOutputStream dcosMock = mock(DownloadCountingOutputStream.class);
-
-        DownloadImpl di = new DownloadImpl(options, callback) {
-
-            @Override
-            protected DownloadCountingOutputStream getDownloadInstance(String protocol,
-                    DownloadOptions downloadOptions) {
-
-                return dcosMock;
-            }
-        };
-
-        File dpFile = new File(this.tempDir.resolve("dpfile.dp").toString());
-        dpFile.createNewFile();
-        String url = "http://localhost/nonexistingfile.dp";
-        int downloadIndex = 1;
-
-        doNothing().when(dcosMock).startWork();
-        doNothing().when(dcosMock).close();
-
-        KuraException exception = assertThrows(KuraException.class,
-                () -> TestUtil.invokePrivate(di, "incrementalDownloadFromURL", dpFile, url, downloadIndex));
-        assertTrue(exception.getMessage().contains("Failed to verify checksum with empty algorithm"));
-        assertFalse(dpFile.exists());
+        assertFalse(Files.exists(this.tempDir.resolve("name_version.dp")));
+        verify(options.getDeploymentHook(), times(0)).postDownload(any(), any());
+        verify(callback).publishMessage(any(), any(), any());
+        verify(callback, times(0)).installDownloadedFile(any(), any());
     }
 
     @Test
-    public void testIncrementalDownloadFromURLWrongHash() throws Throwable {
-        String deployUri = "uri";
-        String dpName = "name";
-        String dpVersion = "version";
-        long jobId = 1234L;
-
-        DeploymentPackageDownloadOptions options = new DeploymentPackageDownloadOptions(deployUri, dpName, dpVersion);
-        options.setJobId(jobId);
-        options.setDownloadDirectory(this.tempDir.toString());
-        options.setDownloadProtocol("HTTP");
-        options.setHash("MD5:hash");
-        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
-
-        DownloadCountingOutputStream dcosMock = mock(DownloadCountingOutputStream.class);
-
-        DownloadImpl di = new DownloadImpl(options, callback) {
-
-            @Override
-            protected DownloadCountingOutputStream getDownloadInstance(String protocol,
-                    DownloadOptions downloadOptions) {
-
-                return dcosMock;
-            }
-        };
-
-        File dpFile = new File(this.tempDir.resolve("dpfile.dp").toString());
-        dpFile.createNewFile();
-        String url = "http://localhost/nonexistingfile.dp";
-        int downloadIndex = 1;
-
-        doNothing().when(dcosMock).startWork();
-        doNothing().when(dcosMock).close();
-
-        KuraException exception = assertThrows(KuraException.class,
-                () -> TestUtil.invokePrivate(di, "incrementalDownloadFromURL", dpFile, url, downloadIndex));
-        assertTrue(exception.getMessage().contains("Failed to verify checksum with algorithm: MD5"));
-
-        assertFalse(dpFile.exists());
-    }
-
-    @Test
-    public void testIncrementalDownloadFromURL() throws Throwable {
-        String deployUri = "uri";
-        String dpName = "name";
-        String dpVersion = "version";
-        long jobId = 1234L;
-
-        DeploymentPackageDownloadOptions options = new DeploymentPackageDownloadOptions(deployUri, dpName, dpVersion);
-        options.setJobId(jobId);
-        options.setDownloadDirectory(this.tempDir.toString());
-        options.setDownloadProtocol("HTTP");
+    void supportsAnExistingChecksumAlgorithmAndEmptyArtifact() throws Exception {
+        DeploymentPackageDownloadOptions options = stagingOptions();
         options.setHash("MD5:d41d8cd98f00b204e9800998ecf8427e");
         CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        stagedDownload(options, callback, "", "").downloadDeploymentPackageInternal();
 
-        DownloadCountingOutputStream dcosMock = mock(DownloadCountingOutputStream.class);
-
-        DownloadImpl di = new DownloadImpl(options, callback) {
-
-            @Override
-            protected DownloadCountingOutputStream getDownloadInstance(String protocol,
-                    DownloadOptions downloadOptions) {
-
-                return dcosMock;
-            }
-        };
-
-        File dpFile = new File(this.tempDir.resolve("dpfile.dp").toString());
-        dpFile.createNewFile();
-        String url = "http://localhost/nonexistingfile.dp";
-        int downloadIndex = 1;
-
-        doNothing().when(dcosMock).startWork();
-        doNothing().when(dcosMock).close();
-
-        TestUtil.invokePrivate(di, "incrementalDownloadFromURL", dpFile, url, downloadIndex);
-
-        assertTrue(dpFile.exists());
+        assertEquals(0, Files.size(this.tempDir.resolve("name_version.dp")));
+        verify(options.getDeploymentHook()).postDownload(any(), any());
     }
 
     @Test

@@ -610,14 +610,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
                     downloadImplementation.downloadDeploymentPackageInternal();
                 } catch (KuraException e) {
                     logger.warn("deployment package download failed", e);
-
-                    try {
-                        File dpFile = getDpDownloadFile(options);
-                        if (dpFile != null) {
-                            dpFile.delete();
-                        }
-                    } catch (IOException e1) {
-                    }
                 } finally {
                     pendingPackageUrl = null;
                 }
@@ -654,11 +646,12 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
 
-        boolean alreadyDownloaded = false;
-
+        final File dpFile;
+        final boolean alreadyDownloaded;
         try {
-            alreadyDownloaded = downloadImplementation.isAlreadyDownloaded();
-        } catch (KuraException ex) {
+            dpFile = getDpDownloadFile(options);
+            alreadyDownloaded = DownloadFileUtilities.existsAsRegularFile(dpFile.toPath());
+        } catch (IOException ex) {
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
 
@@ -680,8 +673,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
                 }
 
                 this.isInstalling = true;
-                final File dpFile = getDpDownloadFile(options);
-
                 this.installImplementation.setOptions(options);
 
                 Map<String, String> requestProperties = requestContext.getContextProperties();

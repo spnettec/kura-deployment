@@ -30,6 +30,7 @@ import static org.mockito.Mockito.when;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -56,7 +57,6 @@ import org.eclipse.kura.core.deployment.install.DeploymentPackageInstallOptions;
 import org.eclipse.kura.core.deployment.install.InstallImpl;
 import org.eclipse.kura.core.deployment.install.KuraInstallPayload;
 import org.eclipse.kura.core.deployment.uninstall.UninstallImpl;
-import org.eclipse.kura.core.deployment.util.FileUtilities;
 import org.eclipse.kura.core.inventory.resources.SystemBundle;
 import org.eclipse.kura.core.inventory.resources.SystemBundles;
 import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackage;
@@ -1129,16 +1129,8 @@ public class CloudDeploymentHandlerV2Test {
     @Test
     public void testDoExecInstallDownloaded() throws Exception {
 
-        CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2() {
-
-            @Override
-            protected File getDpDownloadFile(final DeploymentPackageInstallOptions options) throws IOException {
-                String dpName = FileUtilities.getFileName(options.getDpName(), options.getDpVersion(), ".dp");
-                String packageFilename = new StringBuilder().append(CloudDeploymentHandlerV2Test.this.directory).append(File.separator).append(dpName)
-                        .toString();
-                return new File(packageFilename);
-            }
-        };
+        CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
+        Files.writeString(this.directory.resolve("heater_1.0.0.dp"), "downloaded package fixture");
         this.handlers.add(handler);
 
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
@@ -1833,8 +1825,9 @@ public class CloudDeploymentHandlerV2Test {
     }
 
     @Test
-    public void testDoExecInstallShouldAbortOnPostDownload() throws KuraException, NoSuchFieldException {
+    public void testDoExecInstallShouldAbortOnPostDownload() throws Exception {
         AtomicBoolean hookCalled = new AtomicBoolean();
+        Files.writeString(this.directory.resolve("test-1.0.sh"), "downloaded script fixture");
 
         CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
         this.handlers.add(handler);
