@@ -27,11 +27,14 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.eclipse.kura.core.deployment.install.InstallImpl;
+
 /** Orders publication of a SystemUpdate and its verifier within the local deployment store. */
 public final class SystemUpdatePublication implements AutoCloseable {
 
     public static final String VERIFIER_SUFFIX = "_verifier.sh";
     private static final int MAX_RECEIPT = 8192;
+    private static final String LEGACY = "undispatched";
     private static final String PREPARED = "PREPARED";
     private static final String COMMITTED = "COMMITTED";
     private static final String RETIRING = "RETIRING";
@@ -111,12 +114,14 @@ public final class SystemUpdatePublication implements AutoCloseable {
         return open(path.getParent(), name.substring(0, name.length() - VERIFIER_SUFFIX.length()));
     }
 
-    /** A receipt-less legacy update retains its existing behavior. */
+    /** Allows a receipt-less legacy artifact to be inspected without admitting its execution. */
     public void requirePublished(Path script) throws IOException {
         Properties properties = read();
         if (properties != null) {
             requireScript(properties, script);
             requirePublished(properties, script);
+        } else {
+            requireNoHistoricalDispatch();
         }
     }
 
@@ -153,6 +158,9 @@ public final class SystemUpdatePublication implements AutoCloseable {
 
     public SystemUpdateExecution admitVerification() throws IOException {
         Properties row = requireCommittedExecution();
+        if (!hasVerifier(row)) {
+            throw new IOException("SystemUpdate was published without a verifier");
+        }
         return execution(row, parseScript(row));
     }
 
@@ -168,15 +176,55 @@ public final class SystemUpdatePublication implements AutoCloseable {
         requireScript(row, script);
         requirePublished(row, script);
         return SystemUpdateExecution.open(this.directory, row.getProperty("id"), row.getProperty("job"), script,
-                row.getProperty("scriptSha256"), row.getProperty("verifierSha256"));
+                row.getProperty("scriptSha256"), row.getProperty("verifierSha256"), legacy(row));
+    }
+
+    boolean adoptLegacy(Path script, String id, long job) throws IOException {
+        if (!script.isAbsolute() || !script.equals(script.normalize())
+                || !script.getParent().toRealPath().equals(script.getParent())
+                || !this.filename.equals(script.getFileName().toString())) {
+            throw new IOException("Legacy SystemUpdate must use its original canonical staged path");
+        }
+
+        Properties current = read();
+        if (current != null) {
+            if (!legacy(current) || !COMMITTED.equals(current.getProperty("phase"))
+                    || !id.equals(current.getProperty("id")) || !Long.toString(job).equals(current.getProperty("job"))) {
+                throw new IOException("Existing SystemUpdate publication must retain its original receipt");
+            }
+            execution(current, script);
+            return false;
+        }
+
+        requireNoHistoricalDispatch();
+        Properties row = newReceipt(script, id, job, COMMITTED);
+        row.setProperty("legacy", LEGACY);
+        remember(row, "script", script);
+        rememberVerifier(row, DownloadFileUtilities.existsAsRegularFile(this.verifier) ? this.verifier : null);
+        recordMissingOriginal(row, "oldScript");
+        recordMissingOriginal(row, "oldVerifier");
+        execution(row, script).requireNoDispatchRecords();
+        write(row);
+        return true;
+    }
+
+    private void requireNoHistoricalDispatch() throws IOException {
+        Path metadata = this.directory.getParent().resolve(this.filename
+                + InstallImpl.PERSISTANCE_SUFFIX);
+        if (!Files.notExists(metadata, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Historical SystemUpdate dispatch is unresolved; preserve its original documents");
+        }
     }
 
     public void requireUnpaired(Path script) throws IOException {
         Properties properties = read();
         if (properties != null) {
             requireScript(properties, script);
-            throw new IOException("A paired SystemUpdate cannot be replaced by an unpaired download");
+            if (hasVerifier(properties)) {
+                throw new IOException("A paired SystemUpdate cannot be replaced by an unpaired download");
+            }
         }
+        requireVerifierAbsent();
     }
 
     public void requireNewDownload(Path script, long job) throws IOException {
@@ -197,40 +245,82 @@ public final class SystemUpdatePublication implements AutoCloseable {
                 throw new IOException("SystemUpdate job already has a publication receipt");
             }
             requireExecutionSettled(previous);
+        } else {
+            requireNoHistoricalDispatch();
         }
     }
 
     public void publish(Path script, Path stagedScript, Path verifier, Path stagedVerifier, long job) throws IOException {
         prepare(script, stagedScript, verifier, stagedVerifier, job);
         // The durable intent fences both readers before either public path is changed.
-        replace(stagedVerifier, verifier);
+        if (stagedVerifier != null) {
+            replace(stagedVerifier, verifier);
+        }
         replace(stagedScript, script);
         requirePublished(script);
     }
 
     void prepare(Path script, Path stagedScript, Path verifier, Path stagedVerifier, long job) throws IOException {
-        if (!this.verifier.equals(verifier)) {
+        if ((verifier == null) != (stagedVerifier == null)
+                || (verifier != null && !this.verifier.equals(verifier))) {
             throw new IOException("SystemUpdate verifier path differs from its publication slot");
         }
         requireNewDownload(script, job);
+        if (verifier == null) {
+            requireUnpaired(script);
+        }
 
-        Properties intent = new Properties();
-        intent.setProperty("schema", "1");
-        intent.setProperty("id", UUID.randomUUID().toString());
-        intent.setProperty("job", Long.toString(job));
-        intent.setProperty("phase", PREPARED);
-        intent.setProperty("script", script.toString());
+        Properties intent = newReceipt(script, UUID.randomUUID().toString(), job, PREPARED);
         remember(intent, "script", stagedScript);
-        remember(intent, "verifier", stagedVerifier);
+        rememberVerifier(intent, stagedVerifier);
         saveOriginal(intent, "oldScript", script);
-        saveOriginal(intent, "oldVerifier", verifier);
+        saveOriginal(intent, "oldVerifier", this.verifier);
         write(intent);
+    }
+
+    private static Properties newReceipt(Path script, String id, long job, String phase) {
+        Properties receipt = new Properties();
+        receipt.setProperty("schema", "1");
+        receipt.setProperty("id", id);
+        receipt.setProperty("job", Long.toString(job));
+        receipt.setProperty("phase", phase);
+        receipt.setProperty("script", script.toString());
+        return receipt;
+    }
+
+    private static void rememberVerifier(Properties row, Path path) throws IOException {
+        if (path == null) {
+            row.setProperty("verifierSha256", "");
+            row.setProperty("verifierFileKey", "");
+        } else {
+            remember(row, "verifier", path);
+        }
+    }
+
+    private static boolean hasVerifier(Properties row) {
+        return !row.getProperty("verifierSha256").isEmpty();
+    }
+
+    private static boolean legacy(Properties row) {
+        return LEGACY.equals(row.getProperty("legacy"));
+    }
+
+    private void requireVerifierAbsent() throws IOException {
+        if (!Files.notExists(this.verifier, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Single-file SystemUpdate has an unexpected verifier");
+        }
     }
 
     private void requirePublished(Properties row, Path script) throws IOException {
         boolean reconcile = PREPARED.equals(row.getProperty("phase"));
+        boolean paired = hasVerifier(row);
+        if (!paired) {
+            requireVerifierAbsent();
+        }
+        boolean identityRequired = reconcile || legacy(row);
         if ((!reconcile && !COMMITTED.equals(row.getProperty("phase")))
-                || !exact(row, "script", script, reconcile) || !exact(row, "verifier", this.verifier, reconcile)) {
+                || !exact(row, "script", script, identityRequired)
+                || (paired && !exact(row, "verifier", this.verifier, identityRequired))) {
             throw new IOException("SystemUpdate publication is unresolved; retain its original receipt and files");
         }
         if (reconcile) {
@@ -245,6 +335,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
     public boolean retire(Path script) throws IOException {
         Properties row = read();
         if (row == null) {
+            requireNoHistoricalDispatch();
             return Files.deleteIfExists(script);
         }
         requireScript(row, script);
@@ -268,8 +359,13 @@ public final class SystemUpdatePublication implements AutoCloseable {
             requirePublished(row, script);
         }
         requireExecutionSettled(row);
+        if (!hasVerifier(row)) {
+            requireVerifierAbsent();
+        }
         boolean hasVerifier = DownloadFileUtilities.existsAsRegularFile(this.verifier);
-        if (!exact(row, "script", script, false) || (hasVerifier && !exact(row, "verifier", this.verifier, false))) {
+        boolean preservedIdentity = legacy(row);
+        if (!exact(row, "script", script, preservedIdentity)
+                || (hasVerifier && !exact(row, "verifier", this.verifier, preservedIdentity))) {
             throw new IOException("SystemUpdate artifacts differ from the retirement receipt");
         }
         row.setProperty("phase", RETIRING);
@@ -304,23 +400,32 @@ public final class SystemUpdatePublication implements AutoCloseable {
 
         // Check both preimages and both visible paths before creating the recovery intent.
         Restoration primary = restoration(row, "script", "oldScript", script);
-        Restoration secondary = restoration(row, "verifier", "oldVerifier", this.verifier);
+        boolean paired = hasVerifier(row);
+        if (!paired) {
+            requireVerifierAbsent();
+        }
+        Restoration secondary = paired ? restoration(row, "verifier", "oldVerifier", this.verifier) : null;
         if (prepared) {
-            if (primary.needsRestore() && secondary.needsRestore()) {
+            if (primary.needsRestore() && (!paired || secondary.needsRestore())) {
                 throw new IOException("Both SystemUpdate artifacts already match the original publication");
             }
-            String member = primary.needsRestore() ? "script" : secondary.needsRestore() ? "verifier" : "none";
+            String member = primary.needsRestore() ? "script"
+                    : paired && secondary.needsRestore() ? "verifier" : "none";
             row.setProperty("rollbackMember", member);
             row.setProperty("phase", ROLLING_BACK);
             write(row);
         } else {
             requireRecoveryState(row, "script", primary);
-            requireRecoveryState(row, "verifier", secondary);
+            if (paired) {
+                requireRecoveryState(row, "verifier", secondary);
+            }
         }
         if (ROLLED_BACK.equals(phase)) {
             return false;
         }
-        restoreMember(row, "verifier", "oldVerifier", this.verifier);
+        if (paired) {
+            restoreMember(row, "verifier", "oldVerifier", this.verifier);
+        }
         restoreMember(row, "script", "oldScript", script);
         row.setProperty("phase", ROLLED_BACK);
         write(row);
@@ -332,7 +437,8 @@ public final class SystemUpdatePublication implements AutoCloseable {
     }
 
     private void requireExecutionSettled(Properties row) throws IOException {
-        SystemUpdateExecution.requireSettled(this.directory, row.getProperty("id"), row.getProperty("job"));
+        SystemUpdateExecution.requireSettled(this.directory, row.getProperty("id"), row.getProperty("job"),
+                hasVerifier(row));
     }
 
     private static void requireRecoveryState(Properties row, String key, Restoration member) throws IOException {
@@ -406,8 +512,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
 
     private static void saveOriginal(Properties row, String key, Path artifact) throws IOException {
         if (!DownloadFileUtilities.existsAsRegularFile(artifact)) {
-            row.setProperty(key, "");
-            row.setProperty(key + "Sha256", "");
+            recordMissingOriginal(row, key);
             return;
         }
         Path link = artifact.resolveSibling(".publication-original-" + UUID.randomUUID());
@@ -415,6 +520,11 @@ public final class SystemUpdatePublication implements AutoCloseable {
         syncDirectory(artifact.getParent());
         row.setProperty(key, link.getFileName().toString());
         row.setProperty(key + "Sha256", hash(link));
+    }
+
+    private static void recordMissingOriginal(Properties row, String key) {
+        row.setProperty(key, "");
+        row.setProperty(key + "Sha256", "");
     }
 
     private void requireScript(Properties row, Path script) throws IOException {
@@ -448,6 +558,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
         }
         Set<String> names = new HashSet<>(row.stringPropertyNames());
         boolean memberPresent = names.remove("rollbackMember");
+        boolean legacyPresent = names.remove("legacy");
         if (!names.equals(FIELDS) || !"1".equals(row.getProperty("schema"))
                 || !PHASES.contains(row.getProperty("phase"))
                 || memberPresent != rollbackPhase(row.getProperty("phase"))
@@ -455,11 +566,21 @@ public final class SystemUpdatePublication implements AutoCloseable {
                 || !row.getProperty("id").matches("[0-9a-f-]{36}")
                 || !row.getProperty("job").matches("-?[0-9]{1,19}")
                 || !row.getProperty("scriptSha256").matches("[0-9a-f]{64}")
-                || !row.getProperty("verifierSha256").matches("[0-9a-f]{64}")
+                || !validVerifier(row)
+                || (legacyPresent && (!legacy(row)
+                        || !Set.of(COMMITTED, RETIRING, RETIRED).contains(row.getProperty("phase"))
+                        || !row.getProperty("oldScript").isEmpty() || !row.getProperty("oldVerifier").isEmpty()))
                 || !validBackup(row, "oldScript") || !validBackup(row, "oldVerifier")) {
             throw new IOException("Invalid SystemUpdate publication receipt");
         }
         return row;
+    }
+
+    private static boolean validVerifier(Properties row) {
+        return hasVerifier(row) ? row.getProperty("verifierSha256").matches("[0-9a-f]{64}")
+                && !row.getProperty("verifierFileKey").isEmpty()
+                : row.getProperty("verifierFileKey").isEmpty() && row.getProperty("oldVerifier").isEmpty()
+                        && !"verifier".equals(row.getProperty("rollbackMember"));
     }
 
     private static boolean validBackup(Properties row, String key) {

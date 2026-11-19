@@ -158,7 +158,10 @@ public class DownloadImpl implements ProgressListener {
                                 }
                             }
                         }
-                        if (!pair) {
+                        if (!pair && publication != null) {
+                            publication.publish(artifact.target(), artifact.temporary(), null, null,
+                                    this.options.getJobId());
+                        } else if (!pair) {
                             artifact.publish();
                         }
                     }

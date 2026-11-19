@@ -159,11 +159,13 @@ public class InstallImpl {
     }
 
     public void installSh(DeploymentPackageOptions options, File shFile) throws KuraException {
+        boolean withoutVerifier;
         try {
             Path path = systemUpdatePath(shFile);
             try (SystemUpdatePublication publication = openPublication(path)) {
                 SystemUpdateExecution execution = publication.admitExecution(path, options.getJobId());
                 execution.requireUnclaimedUpdate();
+                withoutVerifier = !execution.hasVerifier();
                 updateInstallPersistance(shFile.getName(), options);
                 try {
                     execution.runUpdate();
@@ -173,6 +175,9 @@ public class InstallImpl {
             }
         } catch (IOException e) {
             throw new KuraProcessExecutionErrorException(e, "SystemUpdate publication is unavailable");
+        }
+        if (withoutVerifier) {
+            installCompleteAsync(options, shFile.getName());
         }
     }
 

@@ -19,16 +19,21 @@ public final class SystemUpdatePublicationRecovery {
     private SystemUpdatePublicationRecovery() {
     }
 
+    static Path requireLocalStore() throws IOException {
+        Path store = STORE.toRealPath();
+        Matcher uid = UID.matcher(Files.readString(Path.of("/proc/self/status")));
+        if (!uid.find() || Integer.parseInt(uid.group(1)) != (Integer) Files.getAttribute(store, "unix:uid")) {
+            throw new IOException("Run this operation as the non-Root deployment store owner");
+        }
+        return store;
+    }
+
     public static void main(String[] arguments) {
         try {
             if (arguments.length != 2 || !UUID.fromString(arguments[1]).toString().equals(arguments[1])) {
                 throw new IllegalArgumentException("Expected the script basename and original publication UUID");
             }
-            Path store = STORE.toRealPath();
-            Matcher uid = UID.matcher(Files.readString(Path.of("/proc/self/status")));
-            if (!uid.find() || Integer.parseInt(uid.group(1)) != (Integer) Files.getAttribute(store, "unix:uid")) {
-                throw new IOException("Run recovery as the non-Root deployment store owner");
-            }
+            Path store = requireLocalStore();
             try (SystemUpdatePublication publication = SystemUpdatePublication.open(store, arguments[0])) {
                 System.out.println(publication.restoreOriginal(arguments[1]) ? "ROLLED_BACK" : "ALREADY_ROLLED_BACK");
             }

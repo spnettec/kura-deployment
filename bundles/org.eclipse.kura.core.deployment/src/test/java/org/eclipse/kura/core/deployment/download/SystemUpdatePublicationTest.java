@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Properties;
+import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -184,6 +185,56 @@ class SystemUpdatePublicationTest {
         }
         try (var publication = open()) {
             assertTrue(publication.isAvailable(this.script));
+        }
+    }
+
+    @Test
+    void singlePublicationRetainsItsOriginalJobAndRejectsUnexpectedVerifier() throws Exception {
+        try (var publication = open()) {
+            publication.publish(this.script, staged(this.script, "new script"), null, null, 78);
+            Properties original = receipt();
+            assertEquals("78", original.getProperty("job"));
+            assertEquals("", original.getProperty("verifierSha256"));
+            assertTrue(publication.isAvailable(this.script));
+            assertThrows(IOException.class, publication::admitVerification);
+
+            Files.writeString(this.verifier, "unexpected verifier");
+            assertThrows(IOException.class, () -> publication.requirePublished(this.script));
+            assertThrows(IOException.class, () -> publication.retire(this.script));
+            assertEquals(original, receipt());
+        }
+        assertEquals("new script", Files.readString(this.script));
+        assertEquals("unexpected verifier", Files.readString(this.verifier));
+    }
+
+    @Test
+    void legacyDispatchDocumentHoldsOriginalReceiptLessFiles() throws Exception {
+        Files.writeString(this.script, "legacy script");
+        Path document = this.verification.getParent().resolve(this.script.getFileName() + "_persistance");
+        Files.writeString(document, "job.id=79");
+
+        try (var publication = open()) {
+            var failure = assertThrows(IOException.class,
+                    () -> publication.adoptLegacy(this.script, UUID.randomUUID().toString(), 79));
+            assertTrue(failure.getMessage().contains("dispatch is unresolved"));
+            assertThrows(IOException.class, () -> publication.requireNewDownload(this.script, 80));
+            assertThrows(IOException.class, () -> publication.retire(this.script));
+        }
+        assertEquals("legacy script", Files.readString(this.script));
+        assertEquals("job.id=79", Files.readString(document));
+    }
+
+    @Test
+    void singlePublicationInterruptedBeforeRenameCanRestoreOriginalAbsence() throws Exception {
+        try (var publication = open()) {
+            publication.prepare(this.script, staged(this.script, "new script"), null, null, 81);
+            String id = receipt().getProperty("id");
+            assertThrows(IOException.class, () -> publication.requirePublished(this.script));
+            assertTrue(publication.restoreOriginal(id));
+            assertEquals(id, receipt().getProperty("id"));
+            assertEquals("ROLLED_BACK", receipt().getProperty("phase"));
+            assertFalse(Files.exists(this.script));
+            assertFalse(Files.exists(this.verifier));
         }
     }
 

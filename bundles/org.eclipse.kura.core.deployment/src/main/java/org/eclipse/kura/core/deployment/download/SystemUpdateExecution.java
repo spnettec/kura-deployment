@@ -48,26 +48,28 @@ public final class SystemUpdateExecution {
     private final Path permit;
     private final String id;
     private final String job;
+    private final boolean verifierRequired;
 
-    private SystemUpdateExecution(Path directory, Path permit, String id, String job) {
+    private SystemUpdateExecution(Path directory, Path permit, String id, String job, boolean verifierRequired) {
         this.directory = directory;
         this.permit = permit;
         this.id = id;
         this.job = job;
+        this.verifierRequired = verifierRequired;
     }
 
     static SystemUpdateExecution open(Path directory, String id, String job, Path script, String updateHash,
-            String verifierHash) throws IOException {
+            String verifierHash, boolean legacy) throws IOException {
         if (!MAIN_UID.matcher(Files.readString(PROCESS_STATUS)).find()) {
             throw new IOException("SystemUpdate requires a non-Root Main process");
         }
         requireTrusted(SETPRIV, false, true);
-        Properties expected = binding(id, job, script, updateHash, verifierHash);
+        Properties expected = binding(id, job, script, updateHash, verifierHash, legacy);
         Path permit = PERMITS.resolve(job);
         requireBinding(permit.resolve("authority"), expected);
         requireDigest(permit.resolve(UPDATE), updateHash, true);
-        requireDigest(permit.resolve(VERIFIER), verifierHash, true);
-        return new SystemUpdateExecution(directory, permit, id, job);
+        requireVerifierDigest(permit, verifierHash);
+        return new SystemUpdateExecution(directory, permit, id, job, !verifierHash.isEmpty());
     }
 
     private static void requireBinding(Path manifest, Properties expected) throws IOException {
@@ -91,6 +93,19 @@ public final class SystemUpdateExecution {
         return Long.parseLong(this.job);
     }
 
+    public boolean hasVerifier() {
+        return this.verifierRequired;
+    }
+
+    void requireNoDispatchRecords() throws IOException {
+        for (String operation : new String[] { UPDATE, VERIFIER }) {
+            if (!Files.notExists(marker(operation, ".claim"), NOFOLLOW_LINKS)
+                    || !Files.notExists(marker(operation, ".success"), NOFOLLOW_LINKS)) {
+                throw new IOException("Preserve the original SystemUpdate dispatch records during legacy migration");
+            }
+        }
+    }
+
     public void requireUnclaimedUpdate() throws IOException {
         if (DownloadFileUtilities.existsAsRegularFile(marker(UPDATE, ".claim"))) {
             throw new IOException("SystemUpdate already has an original dispatch claim");
@@ -103,7 +118,7 @@ public final class SystemUpdateExecution {
 
     public boolean canVerify() throws IOException {
         Path result = marker(UPDATE, ".success");
-        return DownloadFileUtilities.existsAsRegularFile(marker(UPDATE, ".claim"))
+        return this.verifierRequired && DownloadFileUtilities.existsAsRegularFile(marker(UPDATE, ".claim"))
                 && DownloadFileUtilities.existsAsRegularFile(result)
                 && Arrays.equals(record(), readRecord(result))
                 && !DownloadFileUtilities.existsAsRegularFile(marker(VERIFIER, ".claim"));
@@ -116,10 +131,10 @@ public final class SystemUpdateExecution {
         run(VERIFIER);
     }
 
-    static void requireSettled(Path directory, String id, String job) throws IOException {
-        var dispatch = new SystemUpdateExecution(directory, null, id, job);
+    static void requireSettled(Path directory, String id, String job, boolean verifierRequired) throws IOException {
+        var dispatch = new SystemUpdateExecution(directory, null, id, job, verifierRequired);
         if (DownloadFileUtilities.existsAsRegularFile(dispatch.marker(UPDATE, ".claim"))) {
-            Path verified = dispatch.marker(VERIFIER, ".success");
+            Path verified = dispatch.marker(verifierRequired ? VERIFIER : UPDATE, ".success");
             if (!DownloadFileUtilities.existsAsRegularFile(verified)
                     || !Arrays.equals(dispatch.record(), readRecord(verified))) {
                 throw new IOException("Preserve the original SystemUpdate dispatch and its unresolved records");
@@ -168,13 +183,15 @@ public final class SystemUpdateExecution {
         SystemUpdatePublication.syncDirectory(this.directory);
     }
 
-    private static Properties binding(String id, String job, Path script, String updateHash, String verifierHash)
+    private static Properties binding(String id, String job, Path script, String updateHash, String verifierHash,
+            boolean legacy)
             throws IOException {
         try {
             if (!UUID.fromString(id).toString().equals(id) || !Long.toString(Long.parseLong(job)).equals(job)
                     || (!script.isAbsolute() || !script.equals(script.normalize())
                             || !script.getFileName().toString().endsWith(".sh"))
-                    || !updateHash.matches("[0-9a-f]{64}") || !verifierHash.matches("[0-9a-f]{64}")) {
+                    || !updateHash.matches("[0-9a-f]{64}")
+                    || (!verifierHash.isEmpty() && !verifierHash.matches("[0-9a-f]{64}"))) {
                 throw new IllegalArgumentException("Invalid SystemUpdate execution binding");
             }
         } catch (IllegalArgumentException e) {
@@ -191,6 +208,9 @@ public final class SystemUpdateExecution {
         result.setProperty("script", script.toString());
         result.setProperty("updateSha256", updateHash);
         result.setProperty("verifierSha256", verifierHash);
+        if (legacy) {
+            result.setProperty("legacy", "undispatched");
+        }
         return result;
     }
 
@@ -213,6 +233,15 @@ public final class SystemUpdateExecution {
         requireTrusted(path, false, executable);
         if (!SystemUpdatePublication.hash(path).equals(digest)) {
             throw new IOException("SystemUpdate authority payload differs: " + path);
+        }
+    }
+
+    private static void requireVerifierDigest(Path permit, String digest) throws IOException {
+        Path verifier = permit.resolve(VERIFIER);
+        if (!digest.isEmpty()) {
+            requireDigest(verifier, digest, true);
+        } else if (!Files.notExists(verifier, NOFOLLOW_LINKS)) {
+            throw new IOException("Single-file SystemUpdate approval contains an unexpected verifier");
         }
     }
 
@@ -272,8 +301,11 @@ public final class SystemUpdateExecution {
     }
 
     private static String issue(String id, String job, Path script, Path update, String updateHash, Path verifier,
-            String verifierHash) throws IOException {
-        Properties approved = binding(id, job, script, updateHash, verifierHash);
+            String verifierHash, boolean legacy) throws IOException {
+        if ((verifier == null) != verifierHash.isEmpty()) {
+            throw new IOException("A reviewed verifier requires its original SHA-256");
+        }
+        Properties approved = binding(id, job, script, updateHash, verifierHash, legacy);
         createTrustedDirectory(PERMITS);
         Path permit = PERMITS.resolve(job);
         createTrustedDirectory(permit);
@@ -294,11 +326,16 @@ public final class SystemUpdateExecution {
                 requireBinding(intent, approved);
             } else {
                 requireDigest(update, updateHash, false);
-                requireDigest(verifier, verifierHash, false);
+                if (verifier != null) {
+                    requireDigest(verifier, verifierHash, false);
+                }
                 publishIntent(intent, approved);
             }
             publishExecutable(update, permit.resolve(UPDATE), updateHash);
-            publishExecutable(verifier, permit.resolve(VERIFIER), verifierHash);
+            if (verifier != null) {
+                publishExecutable(verifier, permit.resolve(VERIFIER), verifierHash);
+            }
+            requireVerifierDigest(permit, verifierHash);
             Files.move(intent, authority, StandardCopyOption.ATOMIC_MOVE);
             SystemUpdatePublication.syncDirectory(permit);
             return resumed ? "RESUMED" : "APPROVED";
@@ -311,7 +348,7 @@ public final class SystemUpdateExecution {
         }
         requireBinding(authority, expected);
         requireDigest(authority.resolveSibling(UPDATE), expected.getProperty("updateSha256"), true);
-        requireDigest(authority.resolveSibling(VERIFIER), expected.getProperty("verifierSha256"), true);
+        requireVerifierDigest(authority.getParent(), expected.getProperty("verifierSha256"));
         return true;
     }
 
@@ -334,15 +371,21 @@ public final class SystemUpdateExecution {
 
     public static void main(String[] arguments) {
         try {
-            if (arguments.length != 7) {
-                throw new IllegalArgumentException("Expected original UUID, job ID, absolute staged path, "
-                        + "local reviewed update path and its SHA-256, local reviewed verifier path and its SHA-256");
+            boolean legacy = arguments.length > 0 && "--adopt-undispatched".equals(arguments[0]);
+            int first = legacy ? 1 : 0;
+            int length = arguments.length - first;
+            if (length != 5 && length != 7) {
+                throw new IllegalArgumentException("Expected optional --adopt-undispatched, receipt UUID, "
+                        + "original job ID, absolute staged path, reviewed update path and SHA-256, "
+                        + "and, if paired, reviewed verifier path and SHA-256");
             }
             if (!ROOT_UID.matcher(Files.readString(PROCESS_STATUS)).find()) {
                 throw new IOException("SystemUpdate execution approval requires local UID 0");
             }
-            System.out.println(issue(arguments[0], arguments[1], Path.of(arguments[2]), absoluteSource(arguments[3]),
-                    arguments[4], absoluteSource(arguments[5]), arguments[6]));
+            System.out.println(issue(arguments[first], arguments[first + 1], Path.of(arguments[first + 2]),
+                    absoluteSource(arguments[first + 3]), arguments[first + 4],
+                    length == 7 ? absoluteSource(arguments[first + 5]) : null,
+                    length == 7 ? arguments[first + 6] : "", legacy));
         } catch (IOException | IllegalArgumentException e) {
             System.err.println("SystemUpdate execution approval refused: " + e.getMessage());
             System.exit(1);
