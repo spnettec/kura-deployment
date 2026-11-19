@@ -531,8 +531,24 @@ def read_fence(journal):
     return value
 
 
+def unprepared_package():
+    if os.path.lexists(JOURNAL / LOCK):
+        return False
+    if os.path.lexists(JOURNAL):
+        with descriptor(open_directory(JOURNAL)) as journal:
+            require(not os.listdir(journal), 'FileMove state exists without its installed maintenance lock')
+    if MANAGER.is_dir():
+        for unit in (FILEMOVE_SOCKET, FILEMOVE_SERVICE):
+            active = systemctl('show', '--property=ActiveState', '--value', unit)
+            job = systemctl('show', '--property=Job', '--value', unit)
+            require(active in ('inactive', 'failed') and not job, 'unprepared FileMove service is not quiescent')
+    return True
+
+
 def begin_maintenance(action):
     require(action in ('remove', 'upgrade', 'deconfigure'), 'invalid FileMove maintenance action')
+    if unprepared_package():
+        return
     with descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal):
         check_settled(journal)
         fence = read_fence(journal)
@@ -549,6 +565,8 @@ def begin_maintenance(action):
 
 
 def finish_maintenance(initial=False, abort=False):
+    if abort and unprepared_package():
+        return
     with descriptor(open_directory(JOURNAL)) as journal, operation_lock(journal):
         fence = read_fence(journal)
         if fence is None and abort:

@@ -16,3 +16,11 @@ if [ "$1" = upgrade ] && [ -f /usr/libexec/kura-filemove/broker.py ]; then
         fi
     done
 fi
+
+case "$1" in
+    install|upgrade)
+        /usr/bin/python3 -I -B - begin replace <<'KURA_DEPLOYMENT_MAIN_GATE'
+@KURA_DEPLOYMENT_MAIN_GATE@
+KURA_DEPLOYMENT_MAIN_GATE
+        ;;
+esac

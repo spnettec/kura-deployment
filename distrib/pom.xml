@@ -164,6 +164,27 @@
                             </target>
                         </configuration>
                     </execution>
+                    <execution>
+                        <id>embed-deployment-main-gate</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>run</goal></goals>
+                        <configuration>
+                            <target>
+                                <copy todir="${project.build.directory}/debian-control" overwrite="true">
+                                    <fileset dir="${project.basedir}/deb/control"/>
+                                </copy>
+                                <loadfile property="deployment.main.gate"
+                                          srcFile="${project.basedir}/src/main/resources/filemove/main_maintenance.py"/>
+                                <replace dir="${project.build.directory}/debian-control"
+                                         token="@KURA_DEPLOYMENT_MAIN_GATE@" value="${deployment.main.gate}">
+                                    <include name="preinst"/>
+                                    <include name="postrm"/>
+                                </replace>
+                                <chmod dir="${project.build.directory}/debian-control" perm="755"
+                                       includes="preinst,postinst,prerm,postrm"/>
+                            </target>
+                        </configuration>
+                    </execution>
                 </executions>
             </plugin>
             <!-- Responsible for copying the dependencies into a known location -->
@@ -201,7 +222,7 @@
                             <deb>${basedir}/target/deb/${package.name}_${package.version}-${package.revision}_${deb.architecture}.deb</deb>
                             <snapshotExpand>true</snapshotExpand>
                             <snapshotTemplate>${package.snapshot}</snapshotTemplate>
-                            <controlDir>${project.basedir}/deb/control</controlDir>
+                            <controlDir>${project.build.directory}/debian-control</controlDir>
                             <skipPOMs>false</skipPOMs>
                             <dataSet>
                                 <data>
@@ -284,6 +305,17 @@
                                 </data>
                                 <data>
                                     <src>${project.basedir}/src/main/resources/filemove/broker.py</src>
+                                    <type>file</type>
+                                    <mapper>
+                                        <type>perm</type>
+                                        <prefix>/usr/libexec/kura-filemove</prefix>
+                                        <user>root</user>
+                                        <group>root</group>
+                                        <filemode>644</filemode>
+                                    </mapper>
+                                </data>
+                                <data>
+                                    <src>${project.basedir}/src/main/resources/filemove/main_maintenance.py</src>
                                     <type>file</type>
                                     <mapper>
                                         <type>perm</type>
