@@ -70,7 +70,7 @@ class InstallIoFailureTest {
     private InstallImpl installer() {
         this.options.setJobId(1234L);
         this.options.setClientId("test-client");
-        InstallImpl installer = new InstallImpl(this.callback, this.workDir.toString(), null);
+        InstallImpl installer = new InstallImpl(this.callback, this.workDir.toString());
         installer.setDeploymentAdmin(this.deploymentAdmin);
         installer.setPackagesPath(this.workDir.toString());
         installer.setDpaConfPath(this.workDir.resolve("packages.properties").toString());

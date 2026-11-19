@@ -142,6 +142,35 @@ public final class SystemUpdatePublication implements AutoCloseable {
         }
     }
 
+    public SystemUpdateExecution admitExecution(Path script, long job) throws IOException {
+        Properties row = requireCommittedExecution();
+        requireScript(row, script);
+        if (!Long.toString(job).equals(row.getProperty("job"))) {
+            throw new IOException("SystemUpdate execution job differs from its original publication");
+        }
+        return execution(row, script);
+    }
+
+    public SystemUpdateExecution admitVerification() throws IOException {
+        Properties row = requireCommittedExecution();
+        return execution(row, parseScript(row));
+    }
+
+    private Properties requireCommittedExecution() throws IOException {
+        Properties row = read();
+        if (row == null || !COMMITTED.equals(row.getProperty("phase"))) {
+            throw new IOException("SystemUpdate execution requires an original committed publication");
+        }
+        return row;
+    }
+
+    private SystemUpdateExecution execution(Properties row, Path script) throws IOException {
+        requireScript(row, script);
+        requirePublished(row, script);
+        return SystemUpdateExecution.open(this.directory, row.getProperty("id"), row.getProperty("job"), script,
+                row.getProperty("scriptSha256"), row.getProperty("verifierSha256"));
+    }
+
     public void requireUnpaired(Path script) throws IOException {
         Properties properties = read();
         if (properties != null) {
@@ -167,6 +196,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
             if (Long.toString(job).equals(previous.getProperty("job"))) {
                 throw new IOException("SystemUpdate job already has a publication receipt");
             }
+            requireExecutionSettled(previous);
         }
     }
 
@@ -237,6 +267,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
         if (PREPARED.equals(phase)) {
             requirePublished(row, script);
         }
+        requireExecutionSettled(row);
         boolean hasVerifier = DownloadFileUtilities.existsAsRegularFile(this.verifier);
         if (!exact(row, "script", script, false) || (hasVerifier && !exact(row, "verifier", this.verifier, false))) {
             throw new IOException("SystemUpdate artifacts differ from the retirement receipt");
@@ -298,6 +329,10 @@ public final class SystemUpdatePublication implements AutoCloseable {
 
     private static boolean rollbackPhase(String phase) {
         return ROLLING_BACK.equals(phase) || ROLLED_BACK.equals(phase);
+    }
+
+    private void requireExecutionSettled(Properties row) throws IOException {
+        SystemUpdateExecution.requireSettled(this.directory, row.getProperty("id"), row.getProperty("job"));
     }
 
     private static void requireRecoveryState(Properties row, String key, Restoration member) throws IOException {
@@ -461,7 +496,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
         syncDirectory(target.getParent());
     }
 
-    private static void syncDirectory(Path directory) throws IOException {
+    static void syncDirectory(Path directory) throws IOException {
         try (FileChannel descriptor = FileChannel.open(directory, StandardOpenOption.READ)) {
             descriptor.force(true);
         }
@@ -489,7 +524,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
         return row.getProperty(key + "Sha256").equals(hash(path));
     }
 
-    private static String hash(Path path) throws IOException {
+    static String hash(Path path) throws IOException {
         MessageDigest digest = sha256();
         try (var input = new DigestInputStream(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), digest)) {
             input.transferTo(java.io.OutputStream.nullOutputStream());

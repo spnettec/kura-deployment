@@ -53,7 +53,6 @@ import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackage;
 import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackages;
 import org.eclipse.kura.data.DataTransportService;
 import org.eclipse.kura.deployment.hook.DeploymentHook;
-import org.eclipse.kura.executor.CommandExecutorService;
 import org.eclipse.kura.marshalling.Marshaller;
 import org.eclipse.kura.message.KuraPayload;
 import org.eclipse.kura.message.KuraResponsePayload;
@@ -147,7 +146,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
     private SystemService systemService;
     private volatile SystemAdminService systemAdminService;
     private DeploymentHookManager deploymentHookManager;
-    private CommandExecutorService executorService;
 
     private static java.util.concurrent.ExecutorService executor = Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
 
@@ -240,14 +238,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         }
     }
 
-    public void setExecutorService(CommandExecutorService executorService) {
-        this.executorService = executorService;
-    }
-
-    public void unsetExecutorService(CommandExecutorService executorService) {
-        this.executorService = null;
-    }
-
     public void setSystemAdminService(SystemAdminService service) {
         this.systemAdminService = service;
     }
@@ -292,7 +282,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         String packagesPath = options.getPackagesPath();
         String kuraDataDir = options.getKuraDataDir();
 
-        this.installImplementation = new InstallImpl(CloudDeploymentHandlerV2.this, kuraDataDir, this.executorService);
+        this.installImplementation = new InstallImpl(CloudDeploymentHandlerV2.this, kuraDataDir);
         this.installImplementation.setPackagesPath(packagesPath);
         this.installImplementation.setDpaConfPath(dpaConfPath);
         this.installImplementation.setDeploymentAdmin(CloudDeploymentHandlerV2.this.deploymentAdmin);
@@ -651,7 +641,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             dpFile = getDpDownloadFile(options);
             alreadyDownloaded = DownloadFileUtilities.existsAsRegularFile(dpFile.toPath());
             if (alreadyDownloaded && options.getSystemUpdate()) {
-                this.installImplementation.checkSystemUpdatePublication(dpFile);
+                this.installImplementation.checkSystemUpdatePublication(dpFile, options.getJobId());
             }
         } catch (IOException ex) {
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
@@ -934,6 +924,9 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             if (hook != null) {
                 hook.postInstall(options.getHookRequestContext(), options.getHookProperties());
             }
+        } catch (InstallImpl.SystemUpdateUncertainException e) {
+            logger.warn("SystemUpdate outcome is UNKNOWN for its original job {}", options.getJobId(), e);
+            this.installImplementation.installUnknownAsync(options, dpFile.getName());
         } catch (Exception e) {
             logger.info("Install exception");
             this.installImplementation.installFailedAsync(options, dpFile.getName(), e);

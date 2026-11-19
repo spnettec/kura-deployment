@@ -369,7 +369,7 @@ public class CloudDeploymentHandlerV2Test {
         KuraRequestPayload request = new KuraRequestPayload();
         KuraMessage message = new KuraMessage(request, reqResources);
 
-        InstallImpl ilMock = new InstallImpl(null, null, null);
+        InstallImpl ilMock = new InstallImpl(null, null);
         TestUtil.setFieldValue(deployment, "installImplementation", ilMock);
 
         KuraMessage resMessage = deployment.doGet(null, message);
@@ -397,7 +397,7 @@ public class CloudDeploymentHandlerV2Test {
         String dpName = "heater";
         String dpVersion = "1.0.0";
         DeploymentPackageInstallOptions options = new DeploymentPackageInstallOptions(dpName, dpVersion);
-        InstallImpl ilMock = new InstallImpl(null, null, null);
+        InstallImpl ilMock = new InstallImpl(null, null);
         TestUtil.setFieldValue(deployment, "installImplementation", ilMock);
         TestUtil.setFieldValue(deployment, "isInstalling", true);
         TestUtil.setFieldValue(ilMock, "options", options);
