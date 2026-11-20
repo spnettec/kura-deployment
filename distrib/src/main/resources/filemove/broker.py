@@ -515,19 +515,48 @@ def socket_state():
         return 'offline', 'inactive'
     enabled = systemctl('is-enabled', FILEMOVE_SOCKET, check=False)
     active = systemctl('show', '--property=ActiveState', '--value', FILEMOVE_SOCKET)
-    require(enabled in ('enabled', 'disabled', 'masked') and active in ('active', 'inactive', 'failed'),
+    require(enabled in ('enabled', 'disabled', 'masked', 'masked-runtime') and active in ('active', 'inactive', 'failed'),
             'FileMove socket state is unresolved')
-    require(enabled != 'masked' or active != 'active', 'FileMove socket is both active and masked')
+    require(enabled not in ('masked', 'masked-runtime') or active != 'active', 'FileMove socket is both active and masked')
     return enabled, active
+
+
+def runtime_mask_identity():
+    with descriptor(open_directory(MANAGER)) as directory:
+        link = os.stat(FILEMOVE_SOCKET, dir_fd=directory, follow_symlinks=False)
+        require(stat.S_ISLNK(link.st_mode) and link.st_uid == link.st_gid == 0 and link.st_nlink == 1
+                and os.readlink(FILEMOVE_SOCKET, dir_fd=directory) == '/dev/null',
+                'preserve the original FileMove runtime mask')
+        after = os.stat(FILEMOVE_SOCKET, dir_fd=directory, follow_symlinks=False)
+        require((after.st_dev, after.st_ino, after.st_ctime_ns) == (link.st_dev, link.st_ino, link.st_ctime_ns),
+                'FileMove runtime mask changed during inspection')
+    return {'boot': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            'device': link.st_dev, 'inode': link.st_ino, 'ctimeNs': link.st_ctime_ns}
+
+
+def require_effective_runtime_mask():
+    properties = systemctl('show', '--property=LoadState,FragmentPath', FILEMOVE_SOCKET)
+    require(dict(line.split('=', 1) for line in properties.splitlines()) ==
+            {'LoadState': 'masked', 'FragmentPath': str(MANAGER / FILEMOVE_SOCKET)},
+            'the original FileMove runtime mask is not effective')
 
 
 def read_fence(journal):
     value = read_record(journal, FENCE)
-    if value is not None:
-        require(set(value) == {'schema', 'root', 'action', 'enabled', 'active'} and value['schema'] == 1
-                and value['root'] == root_identity() and value['action'] in ('remove', 'upgrade', 'deconfigure')
-                and value['enabled'] in ('enabled', 'disabled', 'masked', 'offline')
-                and value['active'] in ('active', 'inactive', 'failed'), 'FileMove maintenance pairing differs')
+    if value is None:
+        return None
+    fields = {'schema', 'root', 'action', 'enabled', 'active'}
+    require(type(value.get('schema')) is int and value.get('root') == root_identity()
+            and value.get('action') in ('remove', 'upgrade', 'deconfigure')
+            and value.get('active') in ('active', 'inactive', 'failed'), 'FileMove maintenance pairing differs')
+    if value['schema'] == 2:
+        require(set(value) == fields | {'runtimeMask'} and value['enabled'] == 'masked-runtime'
+                and value['active'] != 'active' and value['runtimeMask'] == runtime_mask_identity(),
+                'FileMove runtime mask no longer matches its original maintenance record')
+    else:
+        require(value['schema'] == 1 and set(value) == fields
+                and value['enabled'] in ('enabled', 'disabled', 'masked', 'offline'),
+                'FileMove maintenance pairing differs')
     return value
 
 
@@ -554,13 +583,16 @@ def begin_maintenance(action):
         fence = read_fence(journal)
         if fence is None:
             enabled, active = socket_state()
-            write_record(journal, FENCE, dict(schema=1, root=root_identity(), action=action, enabled=enabled,
-                                             active=active))
+            fence = dict(schema=1, root=root_identity(), action=action, enabled=enabled, active=active)
+            if enabled == 'masked-runtime':
+                require_effective_runtime_mask()
+                fence.update(schema=2, runtimeMask=runtime_mask_identity())
+            write_record(journal, FENCE, fence)
         else:
             require(fence['action'] == action, 'different original FileMove package action is pending')
     if MANAGER.is_dir():
         systemctl('stop', FILEMOVE_SOCKET, FILEMOVE_SERVICE)
-        if action == 'remove':
+        if action == 'remove' and fence['enabled'] != 'masked-runtime':
             systemctl('disable', FILEMOVE_SOCKET)
 
 
@@ -584,8 +616,11 @@ def finish_maintenance(initial=False, abort=False):
                 if desired in ('enabled', 'disabled') and desired != actual:
                     require(actual in ('enabled', 'disabled'), 'preserve the original FileMove socket mask')
                     systemctl('enable' if desired == 'enabled' else 'disable', FILEMOVE_SOCKET)
-                elif desired == 'masked':
+                elif desired in ('masked', 'masked-runtime'):
                     require(actual == desired, 'original FileMove socket mask differs')
+                    if desired == 'masked-runtime':
+                        require_effective_runtime_mask()
+                        require(fence['runtimeMask'] == runtime_mask_identity(), 'original FileMove runtime mask differs')
                 if desired != 'offline' and fence['active'] == 'active':
                     systemctl('start', FILEMOVE_SOCKET)
                 elif active == 'active':
