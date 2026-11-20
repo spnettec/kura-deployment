@@ -38,12 +38,6 @@ if ! bash /opt/eclipse/kura/libexec/addons/deployment/kura_deployment_install.sh
     exit 1
 fi
 
-if test -f /tmp/install_error; then
-    echo "Kura Deployment addon installation failed."
-    rm /tmp/install_error
-    exit 1
-fi
-
 if ! /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py prepare; then
     echo "Kura protected FileMove preparation failed."
     exit 1
