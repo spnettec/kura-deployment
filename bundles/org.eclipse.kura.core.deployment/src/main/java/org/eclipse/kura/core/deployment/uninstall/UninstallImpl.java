@@ -12,8 +12,9 @@
  *******************************************************************************/
 package org.eclipse.kura.core.deployment.uninstall;
 
-import java.io.File;
-import java.net.URL;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Date;
 
 import org.eclipse.kura.KuraException;
@@ -72,13 +73,13 @@ public class UninstallImpl {
             if (name != null) {
                 DeploymentPackage dp = this.deploymentAdmin.getDeploymentPackage(name);
                 if (dp != null) {
-                    dp.uninstall();
                     String sUrl = this.installImplementation.getDeployedPackages().getProperty(name);
-                    File dpFile = new File(new URL(sUrl).getPath());
-                    if (!dpFile.delete()) {
+                    Path archive = Path.of(new URI(sUrl));
+                    dp.uninstall();
+                    this.installImplementation.removeRegisteredPackage(name, sUrl);
+                    if (!Files.deleteIfExists(archive)) {
                         logger.warn("Cannot delete file at URL: {}", sUrl);
                     }
-                    this.installImplementation.removePackageFromConfFile(name);
                 }
                 uninstallCompleteAsync(options, name);
 

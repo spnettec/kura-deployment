@@ -17,7 +17,9 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -28,6 +30,7 @@ import java.util.Date;
 import java.util.Properties;
 
 import org.apache.commons.io.FileUtils;
+import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraException;
 import org.eclipse.kura.KuraProcessExecutionErrorException;
@@ -52,7 +55,6 @@ public class InstallImpl {
     private static final Logger logger = LoggerFactory.getLogger(InstallImpl.class);
 
     private static final int PROGRESS_COMPLETE = 100;
-    private static final String MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED = "Configuration file not specified";
 
     public static final String RESOURCE_INSTALL = "install";
 
@@ -98,13 +100,11 @@ public class InstallImpl {
     }
 
     public Properties getDeployedPackages() {
-        Properties deployedPackages = new Properties();
-        try (FileInputStream fis = new FileInputStream(this.dpaConfPath);) {
-            deployedPackages.load(fis);
+        try {
+            return DeploymentPackageRegistry.read(this.dpaConfPath, StandardCharsets.ISO_8859_1);
         } catch (IOException e) {
-            logger.error("Error opening package configuration file", e);
+            throw new UncheckedIOException(e);
         }
-        return deployedPackages;
     }
 
     public void setOptions(DeploymentPackageInstallOptions options) {
@@ -322,7 +322,8 @@ public class InstallImpl {
                 FileUtils.moveFile(downloadedFile, dpPersistentFile);
             }
 
-            addPackageToConfFile(dp.getName(), "file:" + dpPersistentFilePath.toString());
+            DeploymentPackageRegistry.update(this.dpaConfPath, StandardCharsets.ISO_8859_1, dp.getName(),
+                    "file:" + dpPersistentFilePath);
         } catch (IOException ex) {
             logger.error("Unable to move downloaded DP from '" + downloadedFile.getCanonicalPath() + "' to '"
                     + dpPersistentFilePath.toString() + "'.", ex);
@@ -365,40 +366,15 @@ public class InstallImpl {
         }
     }
 
-    private void addPackageToConfFile(String packageName, String packageUrl) {
-        Properties deployedPackages = getDeployedPackages();
-        deployedPackages.setProperty(packageName, packageUrl);
-
-        if (this.dpaConfPath == null) {
-            logger.warn(MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED);
-            return;
-        }
-
-        try (FileOutputStream fos = new FileOutputStream(this.dpaConfPath);) {
-            deployedPackages.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
-        } catch (IOException e) {
-            logger.error("Error writing package configuration file", e);
-        }
+    public void removeRegisteredPackage(String name, String url) throws IOException {
+        DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, StandardCharsets.ISO_8859_1, name, url);
     }
 
     public void removePackageFromConfFile(String packageName) {
-        Properties deployedPackages = getDeployedPackages();
-        deployedPackages.remove(packageName);
-
-        if (this.dpaConfPath == null) {
-            logger.warn(MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED);
-            return;
-        }
-
-        try (FileOutputStream fos = new FileOutputStream(this.dpaConfPath)) {
-            deployedPackages.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
+        try {
+            DeploymentPackageRegistry.update(this.dpaConfPath, StandardCharsets.ISO_8859_1, packageName, null);
         } catch (IOException e) {
-            logger.error("Error writing package configuration file", e);
+            throw new UncheckedIOException(e);
         }
     }
-
 }

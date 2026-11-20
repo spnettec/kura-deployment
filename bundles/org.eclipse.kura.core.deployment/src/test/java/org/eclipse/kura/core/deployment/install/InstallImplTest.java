@@ -244,13 +244,7 @@ public class InstallImplTest {
     public void testInstallDeploymentPackageInternalAddToConfig() throws Throwable {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir) {
-
-            @Override
-            public Properties getDeployedPackages() {
-                return new Properties();
-            }
-        };
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
         DeploymentAdmin deploymentAdminMock = mock(DeploymentAdmin.class);
         ii.setDeploymentAdmin(deploymentAdminMock);
@@ -270,7 +264,7 @@ public class InstallImplTest {
         when(dpMock.getName()).thenReturn("dpname");
         when(dpMock.getVersion()).thenReturn(new Version("1.0.0"));
 
-        ii.setDpaConfPath(null); // make sure this is null, so that we don't test too much
+        ii.setDpaConfPath(this.tempDir.resolve("dpa.properties").toString());
         ii.setPackagesPath(pkgDir.getCanonicalPath());
 
         Object dp = TestUtil.invokePrivate(ii, "installDeploymentPackageInternal", dpFile);
@@ -370,17 +364,8 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir) {
-
-            @Override
-            public Properties getDeployedPackages() {
-                return new Properties();
-            }
-        };
-
-        ii.removePackageFromConfFile("test");
-
-        // nothing else to test
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
+        assertThrows(java.io.UncheckedIOException.class, () -> ii.removePackageFromConfFile("test"));
     }
 
     @Test
@@ -388,19 +373,9 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        final Properties properties = new Properties();
-        properties.put("test", "testval");
-        properties.put("test2", "testval2");
-
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir) {
-
-            @Override
-            public Properties getDeployedPackages() {
-                return properties;
-            }
-        };
-
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
         String dpaConfPath = this.tempDir.resolve("dpaconfig_test").toString();
+        Files.writeString(Path.of(dpaConfPath), "test=testval\ntest2=testval2\n");
         ii.setDpaConfPath(dpaConfPath);
 
         ii.removePackageFromConfFile("test");
@@ -414,6 +389,37 @@ public class InstallImplTest {
         }
         assertEquals(1, p.size());
         assertEquals("testval2", p.getProperty("test2"));
+    }
+
+    @Test
+    void failedRegistryUpdateReportsFailureAndSuppressesReboot() throws Exception {
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        InstallImpl installer = new InstallImpl(callback, this.tempDir.toString());
+        Path registry = Files.writeString(this.tempDir.resolve("dpa.properties"), "existing=file:/existing.dp\n");
+        Files.createLink(this.tempDir.resolve("linked.properties"), registry);
+        installer.setDpaConfPath(registry.toString());
+        installer.setPackagesPath(this.tempDir.toString());
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("new");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        when(admin.installDeploymentPackage(any())).thenReturn(dp);
+        installer.setDeploymentAdmin(admin);
+        DeploymentPackageInstallOptions options = new DeploymentPackageInstallOptions("new", "1.0.0");
+        options.setJobId(48L);
+        options.setClientId("registry-fixture");
+        options.setReboot(true);
+        doAnswer(call -> {
+            KuraInstallPayload result = call.getArgument(1);
+            assertEquals(InstallStatus.FAILED.getStatusString(), result.getInstallStatus());
+            return null;
+        }).when(callback).publishMessage(eq(options), any(), eq(InstallImpl.RESOURCE_INSTALL));
+
+        installer.installDp(options, Files.writeString(this.tempDir.resolve("new.dp"), "archive").toFile());
+        verify(callback).publishMessage(eq(options), any(), eq(InstallImpl.RESOURCE_INSTALL));
+        Mockito.verifyNoMoreInteractions(callback);
+        assertEquals("existing=file:/existing.dp\n", Files.readString(registry));
+        assertEquals("archive", Files.readString(this.tempDir.resolve("new_1.0.0.dp")));
     }
 
 }

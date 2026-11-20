@@ -19,14 +19,15 @@ import org.apache.commons.io.input.BoundedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -47,6 +48,7 @@ import javax.xml.parsers.DocumentBuilderFactory;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraRuntimeException;
 import org.eclipse.kura.configuration.ConfigurableComponent;
@@ -435,16 +437,14 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         try {
             dp = this.deploymentAdmin.getDeploymentPackage(name);
             if (dp != null) {
+                String sUrl = readDeployedPackages().getProperty(name);
+                Path archive = Path.of(new URI(sUrl));
                 dp.uninstall();
-
-                Properties deployedPackages = readDeployedPackages();
-                String sUrl = deployedPackages.getProperty(name);
-                File dpFile = new File(new URI(sUrl).getPath());
-                if (!Files.deleteIfExists(dpFile.toPath())) {
+                DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, Charset.defaultCharset(), name, sUrl);
+                if (!Files.deleteIfExists(archive)) {
                     logger.warn("Cannot delete file at URL: {}", sUrl);
                 }
                 successful = true;
-                removePackageFromConfFile(name);
             }
         } catch (Exception e) {
             ex = e;
@@ -519,13 +519,11 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     }
 
     protected Properties readDeployedPackages() {
-        Properties deployedPackages = new Properties();
-        try (FileReader fr = new FileReader(this.dpaConfPath)) {
-            deployedPackages.load(fr);
+        try {
+            return DeploymentPackageRegistry.read(this.dpaConfPath, Charset.defaultCharset());
         } catch (IOException e) {
-            logger.error("Exception loading deployment packages configuration file", e);
+            throw new UncheckedIOException(e);
         }
-        return deployedPackages;
     }
 
     private DeploymentPackage installDeploymentPackageInternal(String urlSpec, boolean preserveRegisteredArchive)
@@ -561,7 +559,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
                 }
             }
 
-            addPackageToConfFile(dp.getName(), "file:" + dpPersistentFilePath);
+            DeploymentPackageRegistry.update(this.dpaConfPath, Charset.defaultCharset(), dp.getName(), "file:" + dpPersistentFilePath);
         } finally {
             // Preserve local source files on failure; remove temporary remote downloads.
             if (download && dpFile.exists() && (dpPersistentFile == null
@@ -647,38 +645,6 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     private File getFileFromFilesystem(URL url) {
         return new File(url.getPath());
-    }
-
-    private void addPackageToConfFile(String packageName, String packageUrl) {
-        Properties deployedPackages = readDeployedPackages();
-        Properties oldDeployedPackages = new Properties();
-        oldDeployedPackages.putAll(deployedPackages);
-        deployedPackages.setProperty(packageName, packageUrl);
-
-        if (!oldDeployedPackages.equals(deployedPackages)) {
-            writeDPAPropertiesFile(deployedPackages);
-        }
-    }
-
-    private void removePackageFromConfFile(String packageName) {
-        Properties deployedPackages = readDeployedPackages();
-        Properties oldDeployedPackages = new Properties();
-        oldDeployedPackages.putAll(deployedPackages);
-        deployedPackages.remove(packageName);
-
-        if (!oldDeployedPackages.equals(deployedPackages)) {
-            writeDPAPropertiesFile(deployedPackages);
-        }
-    }
-
-    private void writeDPAPropertiesFile(Properties deployedPackages) {
-        try (FileOutputStream fos = new FileOutputStream(this.dpaConfPath)) {
-            deployedPackages.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
-        } catch (IOException e) {
-            logger.error("Error writing package configuration file", e);
-        }
     }
 
     private long getFileDownloadSizeMaxBytes() {

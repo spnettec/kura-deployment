@@ -25,8 +25,6 @@ import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doCallRealMethod;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -36,7 +34,6 @@ import static org.mockito.Mockito.when;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
@@ -190,16 +187,10 @@ public class DeploymentAgentTest {
 
     @Test
     public void testUninstaller() throws Exception {
-        Properties packages = new Properties();
-        packages.put(DP_NAME, this.directory.resolve("nonExistingDp.dp").toUri().toString());
-        DeploymentAgent svc = new DeploymentAgent() {
-            @Override
-            protected Properties readDeployedPackages() {
-                return packages;
-            }
-        };
-        this.agents.add(svc);
-        TestUtil.setFieldValue(svc, "dpaConfPath", this.directory.resolve("dpa.properties").toString());
+        DeploymentAgent svc = this.deploymentAgent;
+        Path registry = this.directory.resolve("dpa.properties");
+        Files.writeString(registry, DP_NAME + "=" + this.directory.resolve("nonExistingDp.dp").toUri() + "\n");
+        TestUtil.setFieldValue(svc, "dpaConfPath", registry.toString());
         EventAdmin events = mock(EventAdmin.class);
         svc.setEventAdmin(events);
         CompletableFuture<Event> completed = new CompletableFuture<>();
@@ -215,7 +206,7 @@ public class DeploymentAgentTest {
         assertEquals(DP_NAME, event.getProperty("deploymentpackage.name"));
         verify(dp).uninstall();
         assertFalse(svc.isUninstallingDeploymentPackage(DP_NAME));
-        assertFalse(packages.containsKey(DP_NAME));
+        assertFalse(svc.readDeployedPackages().containsKey(DP_NAME));
     }
 
     @Test
@@ -391,143 +382,29 @@ public class DeploymentAgentTest {
     }
 
     @Test
-    public void testAddPackageToConfFileNoConfigFile() throws Throwable {
-        // test adding packages to configuration file that is not set
+    void registryPublicationFailureKeepsArchiveAndReportsUnsuccessfulUninstall() throws Exception {
+        Path archive = Files.writeString(this.directory.resolve("example.dp"), "original archive");
+        Path registry = Files.writeString(this.directory.resolve("dpa.properties"),
+                DP_NAME + "=" + archive.toUri() + "\nother=file:/other.dp\n");
+        // A second link must continue to observe the registered data.
+        Path original = Files.createLink(this.directory.resolve("original.properties"), registry);
+        TestUtil.setFieldValue(this.deploymentAgent, "dpaConfPath", registry.toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        when(admin.getDeploymentPackage(DP_NAME)).thenReturn(mock(DeploymentPackage.class));
+        this.deploymentAgent.setDeploymentAdmin(admin);
+        CompletableFuture<Event> completed = new CompletableFuture<>();
+        EventAdmin events = mock(EventAdmin.class);
+        doAnswer(i -> { completed.complete(i.getArgument(0)); return null; }).when(events).postEvent(any());
+        this.deploymentAgent.setEventAdmin(events);
 
-        final Properties deployedPackages = mock(Properties.class);
-        DeploymentAgent svc = new DeploymentAgent() {
-
-            @Override
-            protected Properties readDeployedPackages() {
-                return deployedPackages;
-            }
-        };
-        this.agents.add(svc);
-
-        String dpName = "testdp";
-        String url = "file:///tmp/testdp.dp";
-
-        TestUtil.invokePrivate(svc, "addPackageToConfFile", dpName, url);
-
-        verify(deployedPackages, times(1)).setProperty(dpName, url);
-        verify(deployedPackages, times(0)).store((FileOutputStream) any(), any());
-    }
-
-    @Test
-    public void testAddPackageToConfFileStoreException() throws Throwable {
-        // test adding packages to configuration file, but fail doing so
-
-        final Properties deployedPackages = spy(new Properties());
-
-        when(deployedPackages.entrySet()).thenCallRealMethod();
-        doCallRealMethod().when(deployedPackages).setProperty(any(), any());
-
-        DeploymentAgent svc = new DeploymentAgent() {
-
-            @Override
-            protected Properties readDeployedPackages() {
-                return deployedPackages;
-            }
-        };
-        this.agents.add(svc);
-
-        doThrow(new IOException("test")).when(deployedPackages).store((FileOutputStream) any(), any());
-
-        String dpaConfPath = this.directory.resolve("dpa.properties").toString();
-        TestUtil.setFieldValue(svc, "dpaConfPath", dpaConfPath);
-
-        String dpName = "testdp";
-        String url = "file:///tmp/testdp.dp";
-
-        TestUtil.invokePrivate(svc, "addPackageToConfFile", dpName, url);
-
-        verify(deployedPackages, times(1)).setProperty(dpName, url);
-        verify(deployedPackages, times(1)).store((FileOutputStream) any(), any());
-    }
-
-    @Test
-    public void testRemovePackageToConfFileNoConfigFile() throws Throwable {
-        // test removing packages from configuration file that is not set
-
-        Properties deployedPackages = mock(Properties.class);
-
-        DeploymentAgent svc = new DeploymentAgent() {
-
-            @Override
-            protected Properties readDeployedPackages() {
-                return deployedPackages;
-            }
-        };
-        this.agents.add(svc);
-
-        String dpName = "testdp";
-
-        TestUtil.invokePrivate(svc, "removePackageFromConfFile", dpName);
-
-        verify(deployedPackages, times(1)).remove(dpName);
-        verify(deployedPackages, times(0)).store((FileOutputStream) any(), any());
-    }
-
-    @Test
-    public void testRemovePackageToConfFileStoreException() throws Throwable {
-        // test removing packages from configuration file, but fail doing so
-
-        final Properties props = new Properties();
-        props.put("testdp", "file:///tmp/testdp.dp");
-
-        final Properties deployedPackages = spy(props);
-        when(deployedPackages.entrySet()).thenCallRealMethod();
-
-        DeploymentAgent svc = new DeploymentAgent() {
-
-            @Override
-            protected Properties readDeployedPackages() {
-                return deployedPackages;
-            }
-        };
-        this.agents.add(svc);
-
-        doThrow(new IOException("test")).when(deployedPackages).store((FileOutputStream) any(), any());
-
-        String dpaConfPath = this.directory.resolve("dpa.properties").toString();
-        TestUtil.setFieldValue(svc, "dpaConfPath", dpaConfPath);
-
-        String dpName = "testdp";
-
-        TestUtil.invokePrivate(svc, "removePackageFromConfFile", dpName);
-
-        verify(deployedPackages, times(1)).remove(dpName);
-        verify(deployedPackages, times(1)).store((FileOutputStream) any(), any());
-    }
-
-    @Test
-    public void testRemovePackageToConfFile() throws Throwable {
-        // test removing packages from configuration file
-
-        final Properties props = new Properties();
-        props.put("testdp", "file:///tmp/testdp.dp");
-
-        final Properties deployedPackages = spy(props);
-        when(deployedPackages.entrySet()).thenCallRealMethod();
-
-        DeploymentAgent svc = new DeploymentAgent() {
-
-            @Override
-            protected Properties readDeployedPackages() {
-                return deployedPackages;
-            }
-        };
-        this.agents.add(svc);
-
-        String dpaConfPath = this.directory.resolve("dpa.properties").toString();
-        TestUtil.setFieldValue(svc, "dpaConfPath", dpaConfPath);
-
-        String dpName = "testdp";
-
-        TestUtil.invokePrivate(svc, "removePackageFromConfFile", dpName);
-
-        verify(deployedPackages, times(1)).remove(dpName);
-        verify(deployedPackages, times(1)).store((FileOutputStream) any(), any());
+        this.deploymentAgent.uninstallDeploymentPackageAsync(DP_NAME);
+        Event event = completed.get(5, TimeUnit.SECONDS);
+        assertEquals(false, event.getProperty(DeploymentAgentService.EVENT_SUCCESSFUL));
+        assertTrue(event.getProperty(DeploymentAgentService.EVENT_EXCEPTION) instanceof IOException);
+        assertEquals("original archive", Files.readString(archive));
+        assertTrue(Files.isSameFile(original, registry));
+        assertEquals(archive.toUri().toString(), this.deploymentAgent.readDeployedPackages().getProperty(DP_NAME));
+        assertEquals("file:/other.dp", this.deploymentAgent.readDeployedPackages().getProperty("other"));
     }
 
     @Test
