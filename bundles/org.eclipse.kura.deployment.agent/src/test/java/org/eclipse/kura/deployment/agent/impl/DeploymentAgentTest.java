@@ -306,6 +306,31 @@ public class DeploymentAgentTest {
     }
 
     @Test
+    void failedReplacementPreservesRegisteredArchive() throws Throwable {
+        Path packages = this.directory;
+        Path source = Files.writeString(packages.resolve("incoming.dp"), "candidate");
+        Path archive = Files.writeString(packages.resolve("example_1.0.0.dp"), "original");
+        Path registry = Files.writeString(packages.resolve("dpa.properties"), "example=file:" + archive + "\n");
+        DeploymentAgent target = this.deploymentAgent;
+        TestUtil.setFieldValue(target, "packagesPath", packages.toString());
+        TestUtil.setFieldValue(target, "dpaConfPath", registry.toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenAnswer(invocation -> {
+            Files.delete(source);
+            return dp;
+        });
+
+        assertThrows(IOException.class,
+                () -> TestUtil.invokePrivate(target, "installDeploymentPackageInternal", source.toUri().toString(), false));
+        assertEquals("original", Files.readString(archive));
+        assertEquals("example=file:" + archive + "\n", Files.readString(registry));
+    }
+
+    @Test
     public void testInstallDeploymentPackageInternal() throws Throwable {
         DeploymentPackage dp = mock(DeploymentPackage.class);
         when(dp.getName()).thenReturn(DP_NAME);

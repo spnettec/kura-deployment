@@ -29,7 +29,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.Date;
 import java.util.Properties;
 
-import org.apache.commons.io.FileUtils;
 import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraException;
@@ -298,43 +297,13 @@ public class InstallImpl {
     private DeploymentPackage installDeploymentPackageInternal(File fileReference)
             throws DeploymentException, IOException {
 
-        DeploymentPackage dp = null;
-        File downloadedFile = fileReference;
-        StringBuilder dpPersistentFilePath = new StringBuilder();
-
-        try (InputStream dpInputStream = new FileInputStream(downloadedFile);) {
-
-            dp = this.deploymentAdmin.installDeploymentPackage(dpInputStream);
-
-            dpPersistentFilePath.append(this.packagesPath);
-            dpPersistentFilePath.append(File.separator);
-            dpPersistentFilePath
-                    .append(FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_"));
-            File dpPersistentFile = new File(dpPersistentFilePath.toString());
-            
-            boolean isDownloadedInPersistentPath = downloadedFile.getCanonicalPath()
-                    .equals(dpPersistentFile.getCanonicalPath());
-
-            if (!isDownloadedInPersistentPath) {
-                logger.info("Moving downloaded DP from '{}' to '{}'.", downloadedFile.getCanonicalPath(),
-                        dpPersistentFile.getCanonicalPath());
-                Files.deleteIfExists(dpPersistentFile.toPath());
-                FileUtils.moveFile(downloadedFile, dpPersistentFile);
-            }
-
-            DeploymentPackageRegistry.update(this.dpaConfPath, StandardCharsets.ISO_8859_1, dp.getName(),
-                    "file:" + dpPersistentFilePath);
-        } catch (IOException ex) {
-            logger.error("Unable to move downloaded DP from '" + downloadedFile.getCanonicalPath() + "' to '"
-                    + dpPersistentFilePath.toString() + "'.", ex);
-            throw ex;
-        } finally {
-            if (!downloadedFile.getCanonicalPath().equals(dpPersistentFilePath.toString())) {
-                downloadedFile.delete();
-            }
+        try (InputStream input = new FileInputStream(fileReference)) {
+            DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
+            String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");
+            DeploymentPackageRegistry.registerArchive(this.dpaConfPath, StandardCharsets.ISO_8859_1, dp.getName(),
+                    fileReference.toPath(), Path.of(this.packagesPath, archive), false);
+            return dp;
         }
-
-        return dp;
     }
 
     private void updateInstallPersistance(String fileName, DeploymentPackageOptions options) throws IOException {

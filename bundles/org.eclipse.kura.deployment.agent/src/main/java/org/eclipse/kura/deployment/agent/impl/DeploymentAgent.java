@@ -18,7 +18,6 @@ import java.util.concurrent.RejectedExecutionException;
 import org.apache.commons.io.input.BoundedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.io.InputStream;
@@ -30,7 +29,6 @@ import java.net.URLConnection;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.GeneralSecurityException;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -546,20 +544,8 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             String dpPersistentFilePath = this.packagesPath + File.separator + dpFsName;
             dpPersistentFile = new File(dpPersistentFilePath);
 
-            // Startup archives may belong to a read-only distribution. Keep the source
-            // valid until the registry points to the published archive.
-            if (!dpFile.getCanonicalPath().equals(dpPersistentFile.getCanonicalPath())) {
-                logger.debug("dpFile.getCanonicalPath(): {}", dpFile.getCanonicalPath());
-                logger.debug("dpPersistentFile.getCanonicalPath(): {}", dpPersistentFile.getCanonicalPath());
-                if (preserveRegisteredArchive) {
-                    publishRegisteredArchive(dpFile.toPath(), dpPersistentFile.toPath());
-                } else {
-                    Files.deleteIfExists(dpPersistentFile.toPath());
-                    FileUtils.moveFile(dpFile, dpPersistentFile);
-                }
-            }
-
-            DeploymentPackageRegistry.update(this.dpaConfPath, Charset.defaultCharset(), dp.getName(), "file:" + dpPersistentFilePath);
+            DeploymentPackageRegistry.registerArchive(this.dpaConfPath, Charset.defaultCharset(), dp.getName(),
+                    dpFile.toPath(), dpPersistentFile.toPath(), preserveRegisteredArchive);
         } finally {
             // Preserve local source files on failure; remove temporary remote downloads.
             if (download && dpFile.exists() && (dpPersistentFile == null
@@ -570,19 +556,6 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         }
 
         return dp;
-    }
-
-    private void publishRegisteredArchive(Path source, Path destination) throws IOException {
-        Path staged = Files.createTempFile(destination.getParent(), ".registered-dp-", ".tmp");
-        try {
-            try (FileOutputStream out = new FileOutputStream(staged.toFile())) {
-                Files.copy(source, out);
-                out.getFD().sync();
-            }
-            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(staged);
-        }
     }
 
     private File getFileFromRemote(URL url) throws GeneralSecurityException, IOException, URISyntaxException {

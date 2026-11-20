@@ -13,6 +13,7 @@
  ******************************************************************************/
 package org.eclipse.kura.core.deployment.install;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -200,6 +201,50 @@ public class InstallImplTest {
         veriDir.delete();
         persDir.delete();
         dpFile.delete();
+    }
+
+    @Test
+    void failedReplacementPreservesRegisteredArchive() throws Throwable {
+        Path packages = this.tempDir;
+        Path source = Files.writeString(packages.resolve("incoming.dp"), "candidate");
+        Path archive = Files.writeString(packages.resolve("example_1.0.0.dp"), "original");
+        Path registry = Files.writeString(packages.resolve("dpa.properties"), "example=file:" + archive + "\n");
+        InstallImpl target = new InstallImpl(mock(CloudDeploymentHandlerV2.class), this.tempDir.toString());
+        target.setPackagesPath(packages.toString());
+        target.setDpaConfPath(registry.toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenAnswer(invocation -> {
+            Files.delete(source);
+            return dp;
+        });
+
+        assertThrows(IOException.class,
+                () -> TestUtil.invokePrivate(target, "installDeploymentPackageInternal", source.toFile()));
+        assertEquals("original", Files.readString(archive));
+        assertEquals("example=file:" + archive + "\n", Files.readString(registry));
+    }
+
+    @Test
+    void existingArchiveThroughDirectoryAliasSurvivesInstallation() throws Throwable {
+        Path packages = Files.createDirectory(this.tempDir.resolve("packages"));
+        Path alias = Files.createSymbolicLink(this.tempDir.resolve("installed"), packages);
+        Path archive = Files.writeString(packages.resolve("example_1.0.0.dp"), "registered archive");
+        InstallImpl target = new InstallImpl(mock(CloudDeploymentHandlerV2.class), this.tempDir.toString());
+        target.setPackagesPath(alias.toString());
+        target.setDpaConfPath(this.tempDir.resolve("dpa.properties").toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenReturn(dp);
+
+        assertSame(dp, TestUtil.invokePrivate(target, "installDeploymentPackageInternal", archive.toFile()));
+        assertEquals("registered archive", Files.readString(archive));
     }
 
     @Test
@@ -420,6 +465,7 @@ public class InstallImplTest {
         Mockito.verifyNoMoreInteractions(callback);
         assertEquals("existing=file:/existing.dp\n", Files.readString(registry));
         assertEquals("archive", Files.readString(this.tempDir.resolve("new_1.0.0.dp")));
+        assertEquals("archive", Files.readString(this.tempDir.resolve("new.dp")));
     }
 
 }
