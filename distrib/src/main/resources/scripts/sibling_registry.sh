@@ -11,13 +11,16 @@ update_sibling_registry() (
     [[ "${sibling}" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
     [ "${action}" = install ] || [ "${action}" = remove ] || [ "${action}" = check ] || return 1
     framework="${base}/${home}/framework"
-    registry="${framework}/sibling-install-order"
     if [ ! -e "${framework}" ] && [ ! -L "${framework}" ] && [ "${action}" = remove ]; then
         return 0
     fi
     [ -d "${framework}" ] && [ ! -L "${framework}" ] || return 1
     # Permit the Core-owned kura symlink; all canonical ancestors must be safe.
-    parent=$(readlink -e -- "${framework}") || return 1
+    local public_framework=${framework}
+    cd -P -- "${public_framework}" || return 1
+    framework=.
+    registry="${framework}/sibling-install-order"
+    parent=$(pwd -P) || return 1
     while :; do
         [ -d "${parent}" ] && [ ! -L "${parent}" ] && [ "$(stat -c '%u' -- "${parent}")" = 0 ] || return 1
         mode=$(stat -c '%a' -- "${parent}") || return 1
@@ -35,6 +38,9 @@ update_sibling_registry() (
     # Open read-only, without truncating or changing any pre-existing inode.
     exec 9< "${lock}" || return 1
     flock -x -w 30 9 || return 1
+    # A waiter may have opened the retired generation's lock before Core switched homes.
+    [[ . -ef "${public_framework}" && ! -L "${public_framework}" &&
+        "${lock}" -ef /dev/fd/9 && ! -L "${lock}" ]] || return 1
     [ ! -L "${registry}" ] || return 1
     if [ -e "${registry}" ]; then
         [ -f "${registry}" ] && [ "$(stat -c '%h' -- "${registry}")" = 1 ] || return 1
