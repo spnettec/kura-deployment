@@ -21,7 +21,7 @@ import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.UninstallStatus;
 import org.eclipse.kura.core.deployment.install.InstallImpl;
 import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt;
-import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt.Outcome;
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
 import org.osgi.service.deploymentadmin.DeploymentAdmin;
 import org.osgi.service.deploymentadmin.DeploymentPackage;
 

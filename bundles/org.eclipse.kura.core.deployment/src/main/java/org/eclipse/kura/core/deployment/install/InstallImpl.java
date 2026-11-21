@@ -14,7 +14,6 @@
 package org.eclipse.kura.core.deployment.install;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -30,6 +29,8 @@ import java.util.Date;
 import java.util.Properties;
 
 import org.eclipse.kura.core.deployment.uninstall.DeploymentPackageUninstallOptions;
+import org.eclipse.kura.internal.deployment.registry.CloudInstallReceipt;
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
 import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt;
 import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
@@ -136,19 +137,66 @@ public class InstallImpl {
         this.dpaConfPath = dpaConfPath;
     }
 
-    public void installDp(DeploymentPackageInstallOptions options, File dpFile) {
-        try {
-            installDeploymentPackageInternal(dpFile);
-            installCompleteAsync(options, dpFile.getName());
-            logger.info("Install completed!");
-        } catch (Exception e) {
-            logger.info("Install failed!");
-            installFailedAsync(options, dpFile.getName(), e);
-            return;
+    public CloudInstallReceipt installReceipt(DeploymentPackageOptions options) throws IOException {
+        return new CloudInstallReceipt(this.dpaConfPath, this.packagesPath, options.getJobId(), options.getDpName(),
+                options.getClientId(), options.getRequestClientId(), options.getNotificationPublisherPid());
+    }
+
+    public Outcome priorInstall(DeploymentPackageInstallOptions options) throws IOException {
+        // An original request cannot exist before the package directory is created.
+        if (Files.notExists(Path.of(this.packagesPath))) {
+            return Outcome.ABSENT;
         }
-        if (options.isReboot()) {
+        CloudInstallReceipt receipt = installReceipt(options);
+        receipt.bindExecutionOptions(options.getDpVersion(), options.isReboot(), options.getRebootDelay());
+        return receipt.inspect();
+    }
+
+    public void installDp(DeploymentPackageInstallOptions options, File dpFile) {
+        installDpAndReport(options, dpFile);
+    }
+
+    /** True only for a fresh, completed execution that may invoke the post-install hook. */
+    public boolean installDpAndReport(DeploymentPackageInstallOptions options, File dpFile) {
+        final CloudInstallReceipt receipt;
+        try {
+            Files.createDirectories(Path.of(this.packagesPath));
+            receipt = installReceipt(options);
+            receipt.bindExecutionOptions(options.getDpVersion(), options.isReboot(), options.getRebootDelay());
+        } catch (Exception refused) {
+            installFailedAsync(options, dpFile.getName(), refused);
+            return false;
+        }
+        Outcome prior;
+        try {
+            prior = dispatch(() -> {
+                Outcome observed = receipt.inspect();
+                if (observed == Outcome.ABSENT) {
+                    installDeploymentPackageInternal(dpFile, receipt);
+                }
+                return observed;
+            });
+        } catch (Exception failure) {
+            try {
+                prior = receipt.inspect();
+            } catch (IOException unverifiable) {
+                logger.warn("Cannot verify original install job {}", options.getJobId(), unverifiable);
+                prior = Outcome.UNKNOWN;
+            }
+            if (prior == Outcome.ABSENT) {
+                installFailedAsync(options, dpFile.getName(), failure);
+                return false;
+            }
+        }
+        if (prior == Outcome.UNKNOWN) {
+            installUnknownAsync(options, dpFile.getName());
+            return false;
+        }
+        installCompleteAsync(options, dpFile.getName());
+        if (prior == Outcome.ABSENT && options.isReboot()) {
             this.callback.rebootAfterDeployment(options.getRebootDelay());
         }
+        return prior == Outcome.ABSENT;
     }
 
     public void checkSystemUpdatePublication(File script, long job) throws IOException {
@@ -207,6 +255,7 @@ public class InstallImpl {
         KuraInstallPayload notify = new KuraInstallPayload(options.getClientId());
         notify.setTimestamp(new Date());
         notify.setInstallStatus(InstallStatus.UNKNOWN.getStatusString());
+        notify.setInstallProgress(0);
         notify.setJobId(options.getJobId());
         notify.setDpName(dpName);
         this.callback.publishMessage(options, notify, RESOURCE_INSTALL);
@@ -312,19 +361,15 @@ public class InstallImpl {
         installCompleteAsync(options, script);
     }
 
-    private DeploymentPackage installDeploymentPackageInternal(File fileReference)
+    private DeploymentPackage installDeploymentPackageInternal(File fileReference, CloudInstallReceipt receipt)
             throws DeploymentException, IOException {
-
-        return dispatch(() -> {
-            DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
-            try (InputStream input = new FileInputStream(fileReference)) {
-                DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
-                String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");
-                DeploymentPackageRegistry.registerArchive(this.dpaConfPath, StandardCharsets.ISO_8859_1, dp.getName(),
-                        fileReference.toPath(), Path.of(this.packagesPath, archive), false);
-                return dp;
-            }
-        });
+        Path staged = receipt.issue(fileReference.toPath());
+        try (InputStream input = Files.newInputStream(staged, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
+            String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");
+            receipt.complete(dp.getName(), Path.of(this.packagesPath, archive), StandardCharsets.ISO_8859_1);
+            return dp;
+        }
     }
 
     private void updateInstallPersistance(String fileName, DeploymentPackageOptions options) throws IOException {

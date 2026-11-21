@@ -1159,6 +1159,7 @@ public class CloudDeploymentHandlerV2Test {
         TestUtil.setFieldValue(handler, "downloadImplementation", dlMock);
 
         InstallImpl installImpl = mock(InstallImpl.class);
+        when(installImpl.priorInstall(any())).thenReturn(org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome.ABSENT);
         TestUtil.setFieldValue(handler, "installImplementation", installImpl);
 
         RequestHandlerContext requestContext = new RequestHandlerContext(null, Collections.emptyMap());
@@ -1169,7 +1170,7 @@ public class CloudDeploymentHandlerV2Test {
         assertEquals(KuraResponsePayload.RESPONSE_CODE_OK, resPayload.getResponseCode(), "Response code should match expected");
 
         awaitTask(handler, "installerFuture");
-        verify(installImpl).installDp(any(), any());
+        verify(installImpl).installDpAndReport(any(), any());
         assertNull(TestUtil.getFieldValue(handler, "activeMaintenance"));
     }
 
@@ -1472,6 +1473,7 @@ public class CloudDeploymentHandlerV2Test {
         handler.setDeploymentHookManager(mock(DeploymentHookManager.class));
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
         var installer = mock(InstallImpl.class);
+        when(installer.priorInstall(any())).thenReturn(org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome.ABSENT);
         TestUtil.setFieldValue(handler, "installImplementation", installer);
         var context = new RequestHandlerContext(null, Collections.emptyMap());
         var queued = new CountDownLatch(1);
@@ -1480,17 +1482,18 @@ public class CloudDeploymentHandlerV2Test {
             handler.doExec(context, maintenanceRequest("install", "first", 501));
             assertThrows(KuraException.class, () -> handler.doExec(context, maintenanceRequest("install", "second", 502)));
             assertThrows(KuraException.class, () -> handler.doExec(context, maintenanceRequest("uninstall", "first", 503)));
-            verifyNoInteractions(installer);
+            verify(installer).priorInstall(org.mockito.ArgumentMatchers.argThat(o -> o.getJobId() == 501L));
+            org.mockito.Mockito.verifyNoMoreInteractions(installer);
             var download = new DeploymentPackageInstallOptions("download", "1.0.0");
             handler.installDownloadedFile(input.toFile(), download);
             verify(installer).installFailedAsync(eq(download), eq("original.dp"), any(KuraException.class));
-            verify(installer, never()).installDp(any(), any());
+            verify(installer, never()).installDpAndReport(any(), any());
         } finally {
             queued.countDown();
         }
         awaitTask(handler, "installerFuture");
         var accepted = org.mockito.ArgumentCaptor.forClass(DeploymentPackageInstallOptions.class);
-        verify(installer).installDp(accepted.capture(), eq(input.toFile()));
+        verify(installer).installDpAndReport(accepted.capture(), eq(input.toFile()));
         assertEquals(501L, accepted.getValue().getJobId());
         assertEquals("first", accepted.getValue().getDpName());
     }

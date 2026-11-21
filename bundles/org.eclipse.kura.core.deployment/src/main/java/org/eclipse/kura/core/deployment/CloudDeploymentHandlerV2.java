@@ -55,7 +55,7 @@ import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackage;
 import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackages;
 import org.eclipse.kura.data.DataTransportService;
 import org.eclipse.kura.deployment.hook.DeploymentHook;
-import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt.Outcome;
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
 import org.eclipse.kura.core.deployment.uninstall.KuraUninstallPayload;
 import org.eclipse.kura.marshalling.Marshaller;
 import org.eclipse.kura.message.KuraPayload;
@@ -386,7 +386,18 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         if (resources.get(0).equals(RESOURCE_DOWNLOAD)) {
             resPayload = doGetDownload();
         } else if (resources.get(0).equals(RESOURCE_INSTALL)) {
-            resPayload = doGetInstall();
+            if (resources.size() == 2 && "result".equals(resources.get(1))) {
+                var options = new DeploymentPackageUninstallOptions(reqMessage.getPayload());
+                options.setClientId(this.dataTransportService.getClientId());
+                setNotificationPublisher(requestContext, options);
+                try {
+                    resPayload = installResult(options, this.installImplementation.installReceipt(options).inspect());
+                } catch (IOException failure) {
+                    throw KuraException.internalError(failure);
+                }
+            } else {
+                resPayload = doGetInstall();
+            }
         } else if (resources.get(0).equals(RESOURCE_UNINSTALL)) {
             var options = new DeploymentPackageUninstallOptions(reqMessage.getPayload());
             options.setClientId(this.dataTransportService.getClientId());
@@ -643,6 +654,17 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         return response;
     }
 
+    private KuraPayload installResult(DeploymentPackageOptions options, Outcome outcome) throws KuraException {
+        if (outcome == Outcome.ABSENT) {
+            throw new KuraException(KuraErrorCode.NOT_FOUND);
+        }
+        var result = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
+        result.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, options.getJobId());
+        result.addMetric(DeploymentPackageOptions.METRIC_DP_NAME, options.getDpName());
+        result.addMetric(KuraInstallPayload.METRIC_INSTALL_STATUS, outcome.name());
+        return result;
+    }
+
     private KuraPayload doExecInstall(RequestHandlerContext requestContext, KuraPayload request) throws KuraException {
         final DeploymentPackageInstallOptions options;
         try {
@@ -656,6 +678,14 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
         reserveMaintenance(options, false);
         try {
+            if (!options.getSystemUpdate()) {
+                setNotificationPublisher(requestContext, options);
+                Outcome prior = this.installImplementation.priorInstall(options);
+                if (prior != Outcome.ABSENT) {
+                    releaseMaintenance(options);
+                    return installResult(options, prior);
+                }
+            }
             checkHook(options);
             File dpFile = getDpDownloadFile(options);
             if (!DownloadFileUtilities.existsAsRegularFile(dpFile.toPath())) {
@@ -669,7 +699,9 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             if (hook != null) {
                 hook.postDownload(options.getHookRequestContext(), options.getHookProperties());
             }
-            setNotificationPublisher(requestContext, options);
+            if (options.getSystemUpdate()) {
+                setNotificationPublisher(requestContext, options);
+            }
             submitMaintenance(options, () -> {
                 try {
                     runInstall(dpFile, options);
@@ -949,8 +981,8 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         try {
             if (options.getSystemUpdate()) {
                 this.installImplementation.installSh(options, dpFile);
-            } else {
-                this.installImplementation.installDp(options, dpFile);
+            } else if (!this.installImplementation.installDpAndReport(options, dpFile)) {
+                return;
             }
             final DeploymentHook hook = options.getDeploymentHook();
             if (hook != null) {

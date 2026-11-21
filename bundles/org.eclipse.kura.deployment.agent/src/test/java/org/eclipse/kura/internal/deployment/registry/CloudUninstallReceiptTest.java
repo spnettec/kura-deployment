@@ -2,7 +2,7 @@
 package org.eclipse.kura.internal.deployment.registry;
 
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
-import static org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt.Outcome.*;
+import static org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;

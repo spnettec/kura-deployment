@@ -84,7 +84,7 @@ public final class DeploymentPackageRegistry {
     public static void admitRegisteredStartup(String filename, Charset charset, String packages, String url)
             throws IOException {
         Path path = resolve(filename);
-        Properties pending = CloudUninstallReceipt.pending(path, Path.of(packages));
+        Properties pending = CloudDeploymentReceipt.pending(path, Path.of(packages));
         if (pending == null) {
             requireNoPendingPublication(filename);
             if (!read(path, charset).containsValue(url)) {
@@ -93,9 +93,11 @@ public final class DeploymentPackageRegistry {
             return;
         }
         Properties entries = read(path, charset);
-        if (!entries.containsValue(url) || url.equals(entries.getProperty(pending.getProperty("name")))
+        String target = CloudDeploymentReceipt.INSTALL.equals(pending.getProperty("format"))
+                ? pending.getProperty("targetName") : pending.getProperty("name");
+        if (target == null || !entries.containsValue(url) || url.equals(entries.getProperty(target))
                 || url.equals(pending.getProperty("url"))) {
-            throw new IOException("Uninstall outcome is unknown for the original registered package");
+            throw new IOException("Deployment outcome is unknown for the original registered package");
         }
         Path input = Path.of(java.net.URI.create(url)).toRealPath();
         if (!input.getParent().equals(Path.of(packages).toRealPath()) || !Files.isRegularFile(input, LinkOption.NOFOLLOW_LINKS)) {
@@ -104,7 +106,7 @@ public final class DeploymentPackageRegistry {
         try (var jar = new java.util.jar.JarFile(input.toFile())) {
             var manifest = jar.getManifest();
             String name = manifest == null ? null : manifest.getMainAttributes().getValue("DeploymentPackage-SymbolicName");
-            if (name == null || name.equals(pending.getProperty("name")) || !url.equals(entries.getProperty(name))) {
+            if (name == null || name.equals(target) || !url.equals(entries.getProperty(name))) {
                 throw new IOException("Startup archive does not match its original package");
             }
         }
@@ -119,7 +121,8 @@ public final class DeploymentPackageRegistry {
         Path receipt = ArchivePublication.receipt(path);
         Properties entries = read(path, charset);
         while (!Files.notExists(receipt, LinkOption.NOFOLLOW_LINKS)) {
-            if (packages != null && CloudUninstallReceipt.pending(path, Path.of(packages)) != null) {
+            Properties job = packages == null ? null : CloudDeploymentReceipt.pending(path, Path.of(packages));
+            if (job != null && !ArchivePublication.returned(job)) {
                 return entries;
             }
             withLock(path, () -> ArchivePublication.recover(path, packages == null ? null : Path.of(packages)));
@@ -190,7 +193,7 @@ public final class DeploymentPackageRegistry {
         return Files.exists(destination) && Files.isSameFile(source, destination);
     }
 
-    private static void publishArchive(Path source, Path destination, boolean retainSource) throws IOException {
+    static void publishArchive(Path source, Path destination, boolean retainSource) throws IOException {
         Path staged = stageArchive(source, destination, retainSource);
         try {
             Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -228,7 +231,7 @@ public final class DeploymentPackageRegistry {
         }
     }
 
-    private static Path stageArchive(Path source, Path destination, boolean retainSource) throws IOException {
+    static Path stageArchive(Path source, Path destination, boolean retainSource) throws IOException {
         Path directory = destination.toAbsolutePath().getParent();
         Path staged = Files.createTempFile(directory, ".registered-dp-", ".tmp");
         boolean ready = false;
@@ -306,7 +309,7 @@ public final class DeploymentPackageRegistry {
         }
     }
 
-    private static Path stageRegistry(Path path, Properties entries) throws IOException {
+    static Path stageRegistry(Path path, Properties entries) throws IOException {
         Path staged = Files.createTempFile(path.getParent(), ".dpa-", ".pending");
         boolean ready = false;
         try {

@@ -72,9 +72,24 @@ final class ArchivePublication {
     }
 
     static void prepare(Path registry, Path archive, Path stagedRegistry, Path stagedArchive) throws IOException {
+        prepare(registry, archive, stagedRegistry, stagedArchive, null);
+    }
+
+    static boolean returned(Properties record) {
+        return record != null && CloudDeploymentReceipt.INSTALL.equals(record.getProperty("format"))
+                && "returned".equals(record.getProperty("phase"));
+    }
+
+    static void prepare(Path registry, Path archive, Path stagedRegistry, Path stagedArchive, Properties job)
+            throws IOException {
         Path directory = archive.toAbsolutePath().getParent().toRealPath();
         Properties record = new Properties();
-        record.setProperty("format", "1");
+        if (job == null) {
+            record.setProperty("format", "1");
+        } else {
+            record.putAll(job);
+            record.setProperty("phase", "returned");
+        }
         record.setProperty("root", key(registry.getRoot()));
         record.setProperty("registry", registry.toString());
         record.setProperty("registryDirectory", key(registry.getParent()));
@@ -94,6 +109,9 @@ final class ArchivePublication {
             try (var out = FileChannel.open(temp, StandardOpenOption.WRITE)) {
                 record.store(Channels.newOutputStream(out), null);
                 out.force(true);
+            }
+            if (job != null && Files.size(temp) > 65536) {
+                throw new IOException("Oversized cloud install publication receipt");
             }
             Files.move(temp, marker, StandardCopyOption.ATOMIC_MOVE);
             sync(registry.getParent());
@@ -132,12 +150,20 @@ final class ArchivePublication {
             throw new IOException("Invalid deployment publication receipt", malformed);
         }
         Path dir = packages.toRealPath();
-        if (!"1".equals(record.getProperty("format")) || !registry.toString().equals(record.getProperty("registry"))
+        if ((!"1".equals(record.getProperty("format")) && !returned(record)) || !registry.toString().equals(record.getProperty("registry"))
                 || !key(registry.getRoot()).equals(record.getProperty("root"))
                 || !key(registry.getParent()).equals(record.getProperty("registryDirectory"))
                 || !dir.toString().equals(record.getProperty("packages"))
                 || !key(dir).equals(record.getProperty("packagesDirectory"))) {
             throw new IOException("Deployment publication layout differs from its receipt");
+        }
+        Path done = null;
+        if (returned(record)) {
+            done = CloudDeploymentReceipt.completionPath(registry, "install", record);
+            if (!done.getFileName().toString().equals(record.getProperty("completion"))
+                    || !Files.notExists(done, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Conflicting cloud installation completion receipt");
+            }
         }
         Path archive = child(dir, record.getProperty("archive"), "", ".dp");
         Path stagedArchive = child(dir, record.getProperty("stagedArchive"), ".registered-dp-", ".tmp");
@@ -158,7 +184,11 @@ final class ArchivePublication {
             Files.move(stagedRegistry, registry, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         }
         sync(registry.getParent());
-        Files.delete(marker);
+        if (done == null) {
+            Files.delete(marker);
+        } else {
+            Files.move(marker, done, StandardCopyOption.ATOMIC_MOVE);
+        }
         sync(registry.getParent());
     }
 
