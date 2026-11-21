@@ -4,8 +4,9 @@
 
 # Package metadata only: never change keys, snapshots, leases or runtime .data.
 # The postrm embeds this function because dpkg removes package payloads first.
-update_sibling_registry() {
+update_sibling_registry() (
     local action=$1 sibling=$2 base=$3 home=$4 framework registry parent mode owner lock tmp rc
+    local registry_mode=644 registry_group=0
     [ "${base}" = /opt/eclipse ] && [ "${home}" = kura ] || return 1
     [[ "${sibling}" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
     [ "${action}" = install ] || [ "${action}" = remove ] || [ "${action}" = check ] || return 1
@@ -39,21 +40,27 @@ update_sibling_registry() {
         [ -f "${registry}" ] && [ "$(stat -c '%h' -- "${registry}")" = 1 ] || return 1
         owner=$(stat -c '%u' -- "${registry}") || return 1
         [ "${owner}" = 0 ] || [ "${owner}" = "$(id -u kurad)" ] || return 1
+        if [ "${owner}" = 0 ]; then
+            registry_mode=$(stat -c '%a' -- "${registry}") || return 1
+            registry_group=$(stat -c '%g' -- "${registry}") || return 1
+            (( (8#${registry_mode} & 8#7022) == 0 )) || return 1
+        fi
     elif [ "${action}" = remove ]; then
         return 0
     fi
     if [ "${action}" = check ]; then
-        exec 9<&-
         return 0
     fi
     tmp=$(mktemp "${framework}/.sibling-install-order.XXXXXX") || return 1
+    trap 'rm -f -- "${tmp}"' EXIT
     # Never chown/chmod a legacy application-owned inode; replace only the
     # registry entry in its protected directory, preserving other hardlinks.
     if [ -f "${registry}" ]; then
         if [ "${action}" = remove ]; then
-            awk -v sibling="${sibling}" '$0 != sibling' "${registry}" > "${tmp}" || { rm -f -- "${tmp}"; return 1; }
+            # Debian sed preserves the final newline status of every retained line.
+            LC_ALL=C sed "/^${sibling}$/d" "${registry}" > "${tmp}" || return 1
         else
-            cat -- "${registry}" > "${tmp}" || { rm -f -- "${tmp}"; return 1; }
+            cat -- "${registry}" > "${tmp}" || return 1
         fi
     fi
     if [ "${action}" = install ]; then
@@ -61,13 +68,26 @@ update_sibling_registry() {
             :
         else
             rc=$?
-            [ "${rc}" = 1 ] || { rm -f -- "${tmp}"; return 1; }
+            [ "${rc}" = 1 ] || return 1
             if [ -s "${tmp}" ] && [ -n "$(tail -c 1 -- "${tmp}")" ]; then
-                printf '\n' >> "${tmp}" || { rm -f -- "${tmp}"; return 1; }
+                printf '\n' >> "${tmp}" || return 1
             fi
-            printf '%s\n' "${sibling}" >> "${tmp}" || { rm -f -- "${tmp}"; return 1; }
+            printf '%s\n' "${sibling}" >> "${tmp}" || return 1
         fi
     fi
-    chown root:root "${tmp}" && chmod 644 "${tmp}" && mv -fT -- "${tmp}" "${registry}" || { rm -f -- "${tmp}"; return 1; }
-    exec 9<&-
-}
+    if [ "${owner:-}" = 0 ]; then
+        if cmp -s -- "${registry}" "${tmp}"; then
+            return 0
+        else
+            [ "$?" = 1 ] || return 1
+        fi
+    fi
+    chown "0:${registry_group}" "${tmp}" || return 1
+    if [ "${owner:-}" = 0 ]; then
+        # Mode bits alone cannot reproduce a site's POSIX ACL entries.
+        cp --attributes-only --preserve=mode -- "${registry}" "${tmp}" || return 1
+    else
+        chmod 644 "${tmp}" || return 1
+    fi
+    mv -fT -- "${tmp}" "${registry}"
+)
