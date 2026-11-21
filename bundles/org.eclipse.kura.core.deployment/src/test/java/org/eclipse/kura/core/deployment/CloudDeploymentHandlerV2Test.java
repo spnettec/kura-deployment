@@ -78,6 +78,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.BundleException;
@@ -92,6 +94,31 @@ import org.osgi.service.deploymentadmin.DeploymentAdmin;
 import org.osgi.service.deploymentadmin.DeploymentPackage;
 
 public class CloudDeploymentHandlerV2Test {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "download", "install", "uninstall" })
+    void rejectsNegativeRequestedRebootDelayBeforeStartingMaintenance(String action) throws Exception {
+        CloudDeploymentHandlerV2 handler = activationFixture();
+        TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
+        DataTransportService transport = mock(DataTransportService.class);
+        handler.setDataTransportService(transport);
+        var payload = new KuraRequestPayload();
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_NAME, "heater");
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_VERSION, "1.0.0");
+        payload.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, 1234L);
+        payload.addMetric(DeploymentPackageInstallOptions.METRIC_DP_INSTALL_SYSTEM_UPDATE, false);
+        payload.addMetric(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI, "https://example.invalid/heater.dp");
+        payload.addMetric(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_PROTOCOL, "HTTPS");
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_REBOOT, true);
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_REBOOT_DELAY, -1);
+        var message = new KuraMessage(payload, Map.of(ARGS_KEY.value(), List.of(action)));
+        var context = new RequestHandlerContext(null, Map.of());
+
+        KuraException refused = assertThrows(KuraException.class, () -> handler.doExec(context, message));
+
+        assertEquals(KuraErrorCode.BAD_REQUEST, refused.getCode());
+        verifyNoInteractions(transport);
+    }
 
     @Test
     void delayedRebootUsesSystemAdministrationWithoutUsingTheExecutor() {

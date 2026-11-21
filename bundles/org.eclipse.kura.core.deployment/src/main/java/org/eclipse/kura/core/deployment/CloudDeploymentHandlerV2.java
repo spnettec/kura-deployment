@@ -553,6 +553,13 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         }
     }
 
+    private void prepareExecutionOptions(DeploymentPackageOptions options) throws KuraException {
+        if (options.isReboot() && options.getRebootDelay() < 0) {
+            throw new KuraException(KuraErrorCode.BAD_REQUEST, "Reboot delay must be non-negative");
+        }
+        options.setClientId(this.dataTransportService.getClientId());
+    }
+
     private KuraPayload doExecDownload(RequestHandlerContext requestContext, KuraPayload request) throws KuraException {
 
         KuraResponsePayload response = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
@@ -561,7 +568,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         try {
             options = new DeploymentPackageDownloadOptions(request, this.deploymentHookManager,
                     this.componentOptions.getDownloadsDirectory());
-            options.setClientId(this.dataTransportService.getClientId());
+            prepareExecutionOptions(options);
         } catch (Exception ex) {
             logger.info("Malformed download request!");
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
@@ -670,7 +677,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         try {
             options = new DeploymentPackageInstallOptions(request, this.deploymentHookManager,
                     this.componentOptions.getDownloadsDirectory());
-            options.setClientId(this.dataTransportService.getClientId());
+            prepareExecutionOptions(options);
         } catch (Exception ex) {
             logger.error("Malformed install request!");
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
@@ -731,7 +738,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         final DeploymentPackageUninstallOptions options;
         try {
             options = new DeploymentPackageUninstallOptions(request);
-            options.setClientId(this.dataTransportService.getClientId());
+            prepareExecutionOptions(options);
         } catch (Exception ex) {
             logger.error("Malformed uninstall request!");
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
