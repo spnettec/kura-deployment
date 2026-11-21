@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
@@ -48,12 +49,7 @@ final class ArchivePublication {
         if (!attr.isRegularFile()) {
             throw new IOException("Expected regular deployment publication file: " + file);
         }
-        MessageDigest digest;
-        try {
-            digest = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException unavailable) {
-            throw new IllegalStateException(unavailable);
-        }
+        MessageDigest digest = sha256();
         try (var input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
             byte[] buffer = new byte[32768];
             int count;
@@ -65,6 +61,14 @@ final class ArchivePublication {
         return attr.fileKey() + "/" + attr.size() + "/" + attr.lastModifiedTime() + "/" + unix.get("uid") + "/"
                 + unix.get("gid") + "/" + unix.get("mode") + "/" + unix.get("nlink") + "/"
                 + HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException(unavailable);
+        }
     }
 
     static void prepare(Path registry, Path archive, Path stagedRegistry, Path stagedArchive) throws IOException {
@@ -99,8 +103,15 @@ final class ArchivePublication {
     }
 
     static void recover(Path registry, Path packages) throws IOException {
+        recover(registry, packages, null);
+    }
+
+    static void recover(Path registry, Path packages, String expectedReceipt) throws IOException {
         Path marker = receipt(registry);
         if (Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) {
+            if (expectedReceipt != null) {
+                throw new IOException("The original deployment publication receipt is absent");
+            }
             return;
         }
         if (packages == null || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
@@ -111,8 +122,12 @@ final class ArchivePublication {
             throw new IOException("Deployment publication receipt is not private");
         }
         Properties record = new Properties();
-        try (var input = Files.newInputStream(marker, LinkOption.NOFOLLOW_LINKS)) {
+        MessageDigest digest = sha256();
+        try (var input = new DigestInputStream(Files.newInputStream(marker, LinkOption.NOFOLLOW_LINKS), digest)) {
             record.load(input);
+            if (expectedReceipt != null && !HexFormat.of().formatHex(digest.digest()).equals(expectedReceipt)) {
+                throw new IOException("Deployment publication receipt differs from the requested digest");
+            }
         } catch (IllegalArgumentException malformed) {
             throw new IOException("Invalid deployment publication receipt", malformed);
         }

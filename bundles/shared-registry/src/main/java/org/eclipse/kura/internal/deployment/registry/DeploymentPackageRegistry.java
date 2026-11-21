@@ -69,6 +69,18 @@ public final class DeploymentPackageRegistry {
         return entries;
     }
 
+    /** Resume only the supplied receipt under the same lock used by the two live installation paths. */
+    public static void recoverPublication(Path registry, Path packages, String receiptSha256) throws IOException {
+        if (receiptSha256 == null || !receiptSha256.matches("[0-9a-f]{64}")) {
+            throw new IOException("Expected the SHA-256 of the original deployment publication receipt");
+        }
+        Path path = resolve(registry.toString());
+        if (Files.notExists(ArchivePublication.receipt(path), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("The original deployment publication receipt is absent");
+        }
+        withLock(path, () -> ArchivePublication.recover(path, packages, receiptSha256));
+    }
+
     private static Properties read(Path path, Charset charset) throws IOException {
         Properties entries = new Properties();
         if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {

@@ -20,7 +20,11 @@ public final class SystemUpdatePublicationRecovery {
     }
 
     static Path requireLocalStore() throws IOException {
-        Path store = STORE.toRealPath();
+        return requireLocalStore(STORE);
+    }
+
+    static Path requireLocalStore(Path directory) throws IOException {
+        Path store = directory.toRealPath();
         Matcher uid = UID.matcher(Files.readString(Path.of("/proc/self/status")));
         if (!uid.find() || Integer.parseInt(uid.group(1)) != (Integer) Files.getAttribute(store, "unix:uid")) {
             throw new IOException("Run this operation as the non-Root deployment store owner");

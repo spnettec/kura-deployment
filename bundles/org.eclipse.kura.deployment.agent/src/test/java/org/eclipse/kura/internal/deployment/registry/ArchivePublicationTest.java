@@ -56,6 +56,20 @@ class ArchivePublicationTest {
     }
 
     @Test
+    void explicitRecoveryRequiresTheOriginalReceiptUnderTheRegistryLock() throws Exception {
+        Path receipt = ArchivePublication.receipt(registry);
+        String digest = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(receipt)));
+        assertThrows(IOException.class, () -> DeploymentPackageRegistry.recoverPublication(registry, packages,
+                "0".repeat(64)));
+        assertEquals("previous archive", Files.readString(archive));
+        assertTrue(Files.exists(stagedRegistry));
+        DeploymentPackageRegistry.recoverPublication(registry, packages, digest);
+        assertRecovered();
+        assertThrows(IOException.class, () -> DeploymentPackageRegistry.recoverPublication(registry, packages, digest));
+    }
+
+    @Test
     void completesBothOriginalRenames() throws IOException {
         assertThrows(IOException.class, () -> DeploymentPackageRegistry.requireNoPendingPublication(registry.toString()));
         assertRecovered();
