@@ -42,8 +42,31 @@ public final class DeploymentPackageRegistry {
         }
     }
 
+    public static void requireNoPendingPublication(String filename) throws IOException {
+        if (filename == null || filename.isEmpty()) {
+            throw new IOException("Deployment package registry path is missing");
+        }
+        Path path = Path.of(filename).toAbsolutePath();
+        // A first install may create both the package directory and the registry.
+        if (!Files.notExists(path.getParent())
+                && !Files.notExists(ArchivePublication.receipt(resolve(filename)), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Read the original pending deployment publication before installing another package");
+        }
+    }
+
     public static Properties read(String filename, Charset charset) throws IOException {
-        return read(resolve(filename), charset);
+        return read(filename, charset, null);
+    }
+
+    public static Properties read(String filename, Charset charset, String packages) throws IOException {
+        Path path = resolve(filename);
+        Path receipt = ArchivePublication.receipt(path);
+        Properties entries = read(path, charset);
+        while (!Files.notExists(receipt, LinkOption.NOFOLLOW_LINKS)) {
+            withLock(path, () -> ArchivePublication.recover(path, packages == null ? null : Path.of(packages)));
+            entries = read(path, charset);
+        }
+        return entries;
     }
 
     private static Properties read(Path path, Charset charset) throws IOException {
@@ -68,31 +91,23 @@ public final class DeploymentPackageRegistry {
         Path path = resolve(filename);
         String url = "file:" + destination;
         // Restarting from an already registered archive needs no write access.
-        if (sameArchive(source, destination) && url.equals(read(path, charset).getProperty(name))) {
+        if (sameArchive(source, destination) && url.equals(read(filename, charset,
+                destination.toAbsolutePath().getParent().toString()).getProperty(name))) {
             return;
         }
         withLock(path, () -> {
+            ArchivePublication.recover(path, destination.toAbsolutePath().getParent());
             Properties entries = read(path, charset);
             String previous = (String) entries.setProperty(name, url);
             boolean sameFile = sameArchive(source, destination);
-            // Keep a recovery copy for a new destination even if its row cannot be stored.
-            // Replacing an existing archive must wait until the new row is ready.
-            boolean newArchive = Files.notExists(destination, LinkOption.NOFOLLOW_LINKS);
-            if (newArchive) {
-                publishArchive(source, destination, retainSource);
-            }
-            Path staged = url.equals(previous) ? null : stageRegistry(path, entries);
-            try {
-                if (!sameFile && !newArchive) {
+            if (url.equals(previous)) {
+                if (!sameFile) {
                     publishArchive(source, destination, retainSource);
                 }
-                if (staged != null) {
-                    publishRegistry(staged, path);
-                }
-            } finally {
-                if (staged != null) {
-                    Files.deleteIfExists(staged);
-                }
+            } else if (sameFile) {
+                store(path, entries);
+            } else {
+                publishPair(path, entries, source, destination, retainSource);
             }
             if (!retainSource && !sameFile) {
                 Files.delete(source);
@@ -105,8 +120,47 @@ public final class DeploymentPackageRegistry {
     }
 
     private static void publishArchive(Path source, Path destination, boolean retainSource) throws IOException {
+        Path staged = stageArchive(source, destination, retainSource);
+        try {
+            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            ArchivePublication.sync(destination.toAbsolutePath().getParent());
+        } finally {
+            Files.deleteIfExists(staged);
+        }
+    }
+
+    private static void publishPair(Path path, Properties entries, Path source, Path destination, boolean retainSource)
+            throws IOException {
+        Path stagedRegistry;
+        try {
+            stagedRegistry = stageRegistry(path, entries);
+        } catch (IOException failure) {
+            // Preserve the established first-install recovery copy without overwriting a retained archive.
+            if (Files.notExists(destination, LinkOption.NOFOLLOW_LINKS)) {
+                publishArchive(source, destination, retainSource);
+            }
+            throw failure;
+        }
+        Path stagedArchive = null;
+        try {
+            stagedArchive = stageArchive(source, destination, retainSource);
+            ArchivePublication.prepare(path, destination, stagedRegistry, stagedArchive);
+            ArchivePublication.recover(path, destination.toAbsolutePath().getParent());
+        } finally {
+            // Once issued, only the original receipt can decide what to publish.
+            if (Files.notExists(ArchivePublication.receipt(path), LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(stagedRegistry);
+                if (stagedArchive != null) {
+                    Files.deleteIfExists(stagedArchive);
+                }
+            }
+        }
+    }
+
+    private static Path stageArchive(Path source, Path destination, boolean retainSource) throws IOException {
         Path directory = destination.toAbsolutePath().getParent();
         Path staged = Files.createTempFile(directory, ".registered-dp-", ".tmp");
+        boolean ready = false;
         try {
             if (retainSource) {
                 // Distribution archives can be read-only. Give the installed copy its own private mode.
@@ -119,12 +173,12 @@ public final class DeploymentPackageRegistry {
             try (var archive = FileChannel.open(staged, StandardOpenOption.READ)) {
                 archive.force(true);
             }
-            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            try (var parent = FileChannel.open(directory, StandardOpenOption.READ)) {
-                parent.force(true);
-            }
+            ready = true;
+            return staged;
         } finally {
-            Files.deleteIfExists(staged);
+            if (!ready) {
+                Files.deleteIfExists(staged);
+            }
         }
     }
 
@@ -140,22 +194,18 @@ public final class DeploymentPackageRegistry {
     private static void update(String filename, Charset charset, String name, String url, String expectedUrl)
             throws IOException {
         Path path = resolve(filename);
-        if (expectedUrl == null && Objects.equals(read(path, charset).getProperty(name), url)) {
+        if (expectedUrl == null && Objects.equals(read(filename, charset).getProperty(name), url)) {
             return;
         }
         withLock(path, () -> {
+            ArchivePublication.recover(path, null);
             Properties entries = read(path, charset);
             if (expectedUrl != null && !expectedUrl.equals(entries.getProperty(name))) {
                 throw new IOException("Deployment package registration changed: " + name);
             }
             Object previous = url == null ? entries.remove(name) : entries.setProperty(name, url);
             if (!Objects.equals(previous, url)) {
-                Path staged = stageRegistry(path, entries);
-                try {
-                    publishRegistry(staged, path);
-                } finally {
-                    Files.deleteIfExists(staged);
-                }
+                store(path, entries);
             }
         });
     }
@@ -173,6 +223,15 @@ public final class DeploymentPackageRegistry {
                     LinkOption.NOFOLLOW_LINKS); var ignored = channel.lock()) {
                 edit.run();
             }
+        }
+    }
+
+    private static void store(Path path, Properties entries) throws IOException {
+        Path staged = stageRegistry(path, entries);
+        try {
+            publishRegistry(staged, path);
+        } finally {
+            Files.deleteIfExists(staged);
         }
     }
 

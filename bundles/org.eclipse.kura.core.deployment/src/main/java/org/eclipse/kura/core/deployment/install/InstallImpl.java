@@ -100,7 +100,7 @@ public class InstallImpl {
 
     public Properties getDeployedPackages() {
         try {
-            return DeploymentPackageRegistry.read(this.dpaConfPath, StandardCharsets.ISO_8859_1);
+            return DeploymentPackageRegistry.read(this.dpaConfPath, StandardCharsets.ISO_8859_1, this.packagesPath);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -297,6 +297,7 @@ public class InstallImpl {
     private DeploymentPackage installDeploymentPackageInternal(File fileReference)
             throws DeploymentException, IOException {
 
+        DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
         try (InputStream input = new FileInputStream(fileReference)) {
             DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
             String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");

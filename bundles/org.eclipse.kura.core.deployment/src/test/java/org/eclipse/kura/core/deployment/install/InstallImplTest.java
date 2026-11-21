@@ -154,6 +154,7 @@ public class InstallImplTest {
         String kuraDataDir = this.tempDir.toString();
         InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
+        ii.setDpaConfPath(this.tempDir.resolve("dpa.properties").toString());
         DeploymentAdmin deploymentAdminMock = mock(DeploymentAdmin.class);
         ii.setDeploymentAdmin(deploymentAdminMock);
 

@@ -53,6 +53,9 @@ class FetchRemoteDeploymentPackageTest {
                 return Files.createTempFile(directory, "remote-", ".dp").toFile();
             }
         };
+        var registry = DeploymentAgent.class.getDeclaredField("dpaConfPath");
+        registry.setAccessible(true);
+        registry.set(this.agent, this.directory.resolve("dpa.properties").toString());
         Properties properties = new Properties();
         properties.setProperty("file.transfer.size.max", "-1");
         SystemService system = mock(SystemService.class);

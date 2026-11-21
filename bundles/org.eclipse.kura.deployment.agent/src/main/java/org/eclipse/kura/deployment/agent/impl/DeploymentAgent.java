@@ -172,6 +172,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             dpaConfFile.getParentFile().mkdirs();
         }
         try {
+            if (!dpaConfFile.exists()) {
+                // An interrupted first publication can legitimately bind an absent registry.
+                DeploymentPackageRegistry.read(this.dpaConfPath, Charset.defaultCharset(), this.packagesPath);
+            }
             if (!dpaConfFile.createNewFile()) {
                 logger.debug("DPA configuration file already available");
             }
@@ -518,7 +522,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     protected Properties readDeployedPackages() {
         try {
-            return DeploymentPackageRegistry.read(this.dpaConfPath, Charset.defaultCharset());
+            return DeploymentPackageRegistry.read(this.dpaConfPath, Charset.defaultCharset(), this.packagesPath);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -526,6 +530,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     private DeploymentPackage installDeploymentPackageInternal(String urlSpec, boolean preserveRegisteredArchive)
             throws DeploymentException, IOException, GeneralSecurityException, URISyntaxException {
+        DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
         URL url = new URI(urlSpec).toURL();
         File dpFile = null;
         final boolean download = !"file".equals(url.getProtocol());
