@@ -702,4 +702,17 @@ public class DeploymentAgentTest {
         assertFalse(agent.isInstallingDeploymentPackage(url));
     }
 
+    @Test
+    void rejectedQueueDoesNotRetainAnUninstallReservation() throws Exception {
+        DeploymentAgent agent = new DeploymentAgent();
+        ExecutorService rejectedExecutor = mock(ExecutorService.class);
+        RejectedExecutionException rejection = new RejectedExecutionException("queue stopped");
+        when(rejectedExecutor.submit(any(Runnable.class))).thenThrow(rejection);
+        TestUtil.setFieldValue(agent, "executor", rejectedExecutor);
+        String name = "queue-rejection-fixture";
+        assertSame(rejection, assertThrows(RejectedExecutionException.class,
+                () -> agent.uninstallDeploymentPackageAsync(name)));
+        assertFalse(agent.isUninstallingDeploymentPackage(name));
+    }
+
 }

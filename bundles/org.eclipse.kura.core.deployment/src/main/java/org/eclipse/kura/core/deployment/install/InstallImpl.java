@@ -100,6 +100,11 @@ public class InstallImpl {
         return this.installVerifDir;
     }
 
+    public <T, E extends Exception> T dispatch(DeploymentPackageRegistry.FelixOperation<T, E> operation)
+            throws IOException, E {
+        return DeploymentPackageRegistry.dispatch(this.dpaConfPath, operation);
+    }
+
     public CloudUninstallReceipt uninstallReceipt(
             DeploymentPackageUninstallOptions options) throws IOException {
         return new CloudUninstallReceipt(this.dpaConfPath, this.packagesPath,
@@ -310,14 +315,16 @@ public class InstallImpl {
     private DeploymentPackage installDeploymentPackageInternal(File fileReference)
             throws DeploymentException, IOException {
 
-        DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
-        try (InputStream input = new FileInputStream(fileReference)) {
-            DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
-            String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");
-            DeploymentPackageRegistry.registerArchive(this.dpaConfPath, StandardCharsets.ISO_8859_1, dp.getName(),
-                    fileReference.toPath(), Path.of(this.packagesPath, archive), false);
-            return dp;
-        }
+        return dispatch(() -> {
+            DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+            try (InputStream input = new FileInputStream(fileReference)) {
+                DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
+                String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");
+                DeploymentPackageRegistry.registerArchive(this.dpaConfPath, StandardCharsets.ISO_8859_1, dp.getName(),
+                        fileReference.toPath(), Path.of(this.packagesPath, archive), false);
+                return dp;
+            }
+        });
     }
 
     private void updateInstallPersistance(String fileName, DeploymentPackageOptions options) throws IOException {

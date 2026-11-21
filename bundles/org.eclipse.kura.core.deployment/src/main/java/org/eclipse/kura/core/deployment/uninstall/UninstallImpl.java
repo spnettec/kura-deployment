@@ -62,49 +62,55 @@ public class UninstallImpl {
         if (packageName == null) {
             return;
         }
-        final CloudUninstallReceipt receipt;
+        Result result;
         try {
-            receipt = this.installImplementation.uninstallReceipt(options);
-            receipt.bindExecutionOptions(options.getDpVersion(), options.isReboot(), options.getRebootDelay());
-            Outcome prior = receipt.inspect();
-            if (prior != Outcome.ABSENT) {
-                notifyOutcome(options, packageName, prior == Outcome.COMPLETED ? UninstallStatus.COMPLETED
-                        : UninstallStatus.UNKNOWN, null);
-                return;
-            }
-            DeploymentPackage dp = this.deploymentAdmin.getDeploymentPackage(packageName);
-            String url = this.installImplementation.getDeployedPackages().getProperty(packageName);
-            if ((dp == null) != (url == null)) {
-                notifyOutcome(options, packageName, UninstallStatus.UNKNOWN, null);
-                return;
-            }
-            try {
-                receipt.issue(url, dp == null ? "" : dp.getVersion().toString(), StandardCharsets.ISO_8859_1);
-            } catch (IOException admissionFailure) {
-                // Publication may have succeeded before a directory sync failed.
-                Outcome observed = receipt.inspect();
-                if (observed == Outcome.ABSENT) {
-                    throw admissionFailure;
-                }
-                notifyOutcome(options, packageName, observed == Outcome.COMPLETED ? UninstallStatus.COMPLETED
-                        : UninstallStatus.UNKNOWN, admissionFailure);
-                return;
-            }
-            try {
-                if (dp != null) {
-                    dp.uninstall();
-                }
-                receipt.complete(StandardCharsets.ISO_8859_1);
-            } catch (Exception uncertain) {
-                notifyOutcome(options, packageName, UninstallStatus.UNKNOWN, uncertain);
-                return;
-            }
+            result = this.installImplementation.dispatch(() -> performUninstall(options, packageName));
         } catch (Exception failure) {
             throw KuraException.internalError(failure);
         }
-        notifyOutcome(options, packageName, UninstallStatus.COMPLETED, null);
-        if (options.isReboot()) {
+        notifyOutcome(options, packageName, result.status(), result.failure());
+        if (result.performed() && options.isReboot()) {
             this.callback.rebootAfterDeployment(options.getRebootDelay());
         }
+    }
+
+    private record Result(UninstallStatus status, Exception failure, boolean performed) { }
+
+    private static Result observed(Outcome outcome, Exception failure) {
+        return new Result(outcome == Outcome.COMPLETED ? UninstallStatus.COMPLETED : UninstallStatus.UNKNOWN,
+                failure, false);
+    }
+
+    private Result performUninstall(DeploymentPackageUninstallOptions options, String packageName) throws IOException {
+        CloudUninstallReceipt receipt = this.installImplementation.uninstallReceipt(options);
+        receipt.bindExecutionOptions(options.getDpVersion(), options.isReboot(), options.getRebootDelay());
+        Outcome prior = receipt.inspect();
+        if (prior != Outcome.ABSENT) {
+            return observed(prior, null);
+        }
+        DeploymentPackage dp = this.deploymentAdmin.getDeploymentPackage(packageName);
+        String url = this.installImplementation.getDeployedPackages().getProperty(packageName);
+        if ((dp == null) != (url == null)) {
+            return observed(Outcome.UNKNOWN, null);
+        }
+        try {
+            receipt.issue(url, dp == null ? "" : dp.getVersion().toString(), StandardCharsets.ISO_8859_1);
+        } catch (IOException admissionFailure) {
+            // Publication may have succeeded before a directory sync failed.
+            Outcome observed = receipt.inspect();
+            if (observed == Outcome.ABSENT) {
+                throw admissionFailure;
+            }
+            return observed(observed, admissionFailure);
+        }
+        try {
+            if (dp != null) {
+                dp.uninstall();
+            }
+            receipt.complete(StandardCharsets.ISO_8859_1);
+        } catch (Exception uncertain) {
+            return observed(Outcome.UNKNOWN, uncertain);
+        }
+        return new Result(UninstallStatus.COMPLETED, null, true);
     }
 }

@@ -33,7 +33,6 @@ import java.security.GeneralSecurityException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -262,14 +261,21 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             this.uninstPackageNames.add(name);
         }
 
-        this.executor.submit(() -> {
-            try {
-                logger.info("About to uninstall package {}", name);
-                execUninstall(name);
-            } catch (final Exception e) {
-                logger.error("Unexpected exception uninstalling {}", name, e);
+        try {
+            this.executor.submit(() -> {
+                try {
+                    logger.info("About to uninstall package {}", name);
+                    execUninstall(name);
+                } catch (final Exception e) {
+                    logger.error("Unexpected exception uninstalling {}", name, e);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            synchronized (this.uninstPackageNames) {
+                this.uninstPackageNames.remove(name);
             }
-        });
+            throw rejected;
+        }
     }
 
     @Override
@@ -433,22 +439,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     }
 
     private void execUninstall(String name) {
-        DeploymentPackage dp = null;
         boolean successful = false;
         Exception ex = null;
         try {
-            dp = this.deploymentAdmin.getDeploymentPackage(name);
-            if (dp != null) {
-                String sUrl = readDeployedPackages().getProperty(name);
-                Path archive = Path.of(new URI(sUrl));
-                DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
-                dp.uninstall();
-                DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, Charset.defaultCharset(), name, sUrl);
-                if (!Files.deleteIfExists(archive)) {
-                    logger.warn("Cannot delete file at URL: {}", sUrl);
-                }
-                successful = true;
-            }
+            successful = DeploymentPackageRegistry.dispatch(this.dpaConfPath, () -> uninstallRegistered(name));
         } catch (Exception e) {
             ex = e;
             logger.error("Exception uninstalling package {}", name, e);
@@ -460,6 +454,22 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             }
             postUninstalledEvent(name, successful, ex);
         }
+    }
+
+    private boolean uninstallRegistered(String name) throws DeploymentException, IOException {
+        DeploymentPackage dp = this.deploymentAdmin.getDeploymentPackage(name);
+        if (dp == null) {
+            return false;
+        }
+        String url = readDeployedPackages().getProperty(name);
+        Path archive = Path.of(URI.create(url));
+        DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        dp.uninstall();
+        DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, Charset.defaultCharset(), name, url);
+        if (!Files.deleteIfExists(archive)) {
+            logger.warn("Cannot delete file at URL: {}", url);
+        }
+        return true;
     }
 
     private void postInstalledEvent(DeploymentPackage dp, String url, boolean successful, Exception e) {
@@ -531,13 +541,11 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     private DeploymentPackage installDeploymentPackageInternal(String urlSpec, boolean preserveRegisteredArchive)
             throws DeploymentException, IOException, GeneralSecurityException, URISyntaxException {
-        if (preserveRegisteredArchive) {
-            DeploymentPackageRegistry.admitRegisteredStartup(this.dpaConfPath, Charset.defaultCharset(), this.packagesPath, urlSpec);
-        } else {
+        if (!preserveRegisteredArchive) {
             DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
         }
         URL url = new URI(urlSpec).toURL();
-        File dpFile = null;
+        final File dpFile;
         final boolean download = !"file".equals(url.getProtocol());
         if (download) {
             dpFile = getFileFromRemote(url);
@@ -545,27 +553,32 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             dpFile = getFileFromFilesystem(url);
         }
 
-        File dpPersistentFile = null;
-        DeploymentPackage dp = null;
-        try (InputStream dpInputStream = new FileInputStream(dpFile);) {
-            dp = this.deploymentAdmin.installDeploymentPackage(dpInputStream);
-
-            String dpFsName = dp.getName() + "_" + dp.getVersion() + ".dp";
-            String dpPersistentFilePath = this.packagesPath + File.separator + dpFsName;
-            dpPersistentFile = new File(dpPersistentFilePath);
-
-            DeploymentPackageRegistry.registerArchive(this.dpaConfPath, Charset.defaultCharset(), dp.getName(),
-                    dpFile.toPath(), dpPersistentFile.toPath(), preserveRegisteredArchive);
+        try {
+            return DeploymentPackageRegistry.dispatch(this.dpaConfPath,
+                    () -> installAndRegister(urlSpec, dpFile, preserveRegisteredArchive));
         } finally {
-            // Preserve local source files on failure; remove temporary remote downloads.
-            if (download && dpFile.exists() && (dpPersistentFile == null
-                    || !Objects.equals(dpPersistentFile.getCanonicalPath(), dpFile.getCanonicalPath()))) {
-                Files.delete(dpFile.toPath());
-                logger.debug("Deleted file: {}", dpFile.getName());
+            // Remote downloads have their own temporary file, even if dispatch admission fails.
+            if (download) {
+                Files.deleteIfExists(dpFile.toPath());
             }
         }
+    }
 
-        return dp;
+    private DeploymentPackage installAndRegister(String url, File source, boolean preserveRegisteredArchive)
+            throws IOException, DeploymentException {
+        if (preserveRegisteredArchive) {
+            DeploymentPackageRegistry.admitRegisteredStartup(this.dpaConfPath, Charset.defaultCharset(),
+                    this.packagesPath, url);
+        } else {
+            DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        }
+        try (InputStream input = new FileInputStream(source)) {
+            DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
+            Path archive = Path.of(this.packagesPath, dp.getName() + "_" + dp.getVersion() + ".dp");
+            DeploymentPackageRegistry.registerArchive(this.dpaConfPath, Charset.defaultCharset(), dp.getName(),
+                    source.toPath(), archive, preserveRegisteredArchive);
+            return dp;
+        }
     }
 
     private File getFileFromRemote(URL url) throws GeneralSecurityException, IOException, URISyntaxException {

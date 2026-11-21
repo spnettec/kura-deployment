@@ -42,6 +42,32 @@ public final class DeploymentPackageRegistry {
         }
     }
 
+    @FunctionalInterface
+    public interface FelixOperation<T, E extends Exception> {
+        T run() throws IOException, E;
+    }
+
+    /** Serialize both bundles' Felix calls through registry publication in the same Main. */
+    public static <T, E extends Exception> T dispatch(String filename, FelixOperation<T, E> operation)
+            throws IOException, E {
+        if (filename == null || filename.isEmpty()) {
+            throw new IOException("Deployment package registry path is missing");
+        }
+        // getCanonicalPath also supports the first install, before the registry directory exists.
+        var registry = Path.of(filename).toFile();
+        String original = registry.getCanonicalPath();
+        String monitor = ("org.eclipse.kura.deployment.dispatch:" + original).intern();
+        if (Thread.holdsLock(monitor)) {
+            throw new IOException("Nested Felix deployment on the same registry");
+        }
+        synchronized (monitor) {
+            if (Thread.currentThread().isInterrupted() || !original.equals(registry.getCanonicalPath())) {
+                throw new IOException("Deployment interrupted or registry changed while waiting");
+            }
+            return operation.run();
+        }
+    }
+
     public static void requireNoPendingPublication(String filename) throws IOException {
         if (filename == null || filename.isEmpty()) {
             throw new IOException("Deployment package registry path is missing");
@@ -61,6 +87,9 @@ public final class DeploymentPackageRegistry {
         Properties pending = CloudUninstallReceipt.pending(path, Path.of(packages));
         if (pending == null) {
             requireNoPendingPublication(filename);
+            if (!read(path, charset).containsValue(url)) {
+                throw new IOException("Startup archive is no longer registered");
+            }
             return;
         }
         Properties entries = read(path, charset);
