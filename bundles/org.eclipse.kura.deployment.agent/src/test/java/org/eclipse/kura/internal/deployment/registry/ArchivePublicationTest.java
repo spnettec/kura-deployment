@@ -41,6 +41,7 @@ class ArchivePublicationTest {
         stagedArchive = Files.writeString(Files.createTempFile(packages, ".registered-dp-", ".tmp"), "new archive");
         stagedRegistry = Files.writeString(Files.createTempFile(registry.getParent(), ".dpa-", ".pending"),
                 "business=file:" + archive + "\n");
+        Files.setPosixFilePermissions(stagedRegistry, Files.getPosixFilePermissions(registry));
         ArchivePublication.prepare(registry, archive, stagedRegistry, stagedArchive);
     }
 
@@ -77,6 +78,17 @@ class ArchivePublicationTest {
         Object originalInode = Files.getAttribute(registry, "unix:ino");
         assertRecovered();
         assertEquals(originalInode, Files.getAttribute(registry, "unix:ino"));
+    }
+
+    @Test
+    void sharedReceiptCannotAuthorizePublication() throws IOException {
+        Path receipt = ArchivePublication.receipt(registry);
+        Files.setPosixFilePermissions(receipt, java.nio.file.attribute.PosixFilePermissions.fromString("rw-rw----"));
+        assertThrows(IOException.class, () -> DeploymentPackageRegistry.read(registry.toString(), ISO_8859_1,
+                packages.toString()));
+        assertEquals("previous archive", Files.readString(archive));
+        assertTrue(Files.exists(stagedRegistry));
+        assertTrue(Files.exists(receipt));
     }
 
     @Test

@@ -240,20 +240,9 @@ public final class DeploymentPackageRegistry {
         boolean ready = false;
         try {
             if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
-                // Honor write access to the file even when its parent permits replacement.
-                try (var ignored = FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-                    if ((int) Files.getAttribute(path, "unix:nlink") != 1) {
-                        throw new IOException("Cannot replace a multiply linked deployment package registry: " + path);
-                    }
-                    Files.copy(path, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
-                    var before = Files.readAttributes(path, PosixFileAttributes.class);
-                    var after = Files.readAttributes(staged, PosixFileAttributes.class);
-                    if (!before.owner().equals(after.owner()) || !before.group().equals(after.group())
-                            || !before.permissions().equals(after.permissions())) {
-                        throw new IOException("Cannot preserve deployment package registry permissions: " + path);
-                    }
-                }
+                Files.copy(path, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
             }
+            verifyReplacement(path, staged);
             try (var output = FileChannel.open(staged, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
                 entries.store(Channels.newOutputStream(output), null);
                 output.force(true);
@@ -263,6 +252,28 @@ public final class DeploymentPackageRegistry {
         } finally {
             if (!ready) {
                 Files.deleteIfExists(staged);
+            }
+        }
+    }
+
+    // Apply the same file write and ownership checks on recovery as on ordinary replacement.
+    static void verifyReplacement(Path registry, Path staged) throws IOException {
+        if ((int) Files.getAttribute(staged, "unix:nlink", LinkOption.NOFOLLOW_LINKS) != 1) {
+            throw new IOException("Deployment registry candidate has additional links");
+        }
+        if (Files.notExists(registry, LinkOption.NOFOLLOW_LINKS)) {
+            if (((int) Files.getAttribute(staged, "unix:mode", LinkOption.NOFOLLOW_LINKS) & 0077) != 0) {
+                throw new IOException("New deployment registry is not private");
+            }
+            return;
+        }
+        try (var ignored = FileChannel.open(registry, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+            var original = Files.readAttributes(registry, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            var candidate = Files.readAttributes(staged, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if ((int) Files.getAttribute(registry, "unix:nlink", LinkOption.NOFOLLOW_LINKS) != 1
+                    || !original.owner().equals(candidate.owner()) || !original.group().equals(candidate.group())
+                    || !original.permissions().equals(candidate.permissions())) {
+                throw new IOException("Cannot preserve deployment registry access on recovery");
             }
         }
     }

@@ -106,6 +106,10 @@ final class ArchivePublication {
         if (packages == null || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Deployment publication requires its configured package directory and receipt");
         }
+        if ((int) Files.getAttribute(marker, "unix:nlink", LinkOption.NOFOLLOW_LINKS) != 1
+                || ((int) Files.getAttribute(marker, "unix:mode", LinkOption.NOFOLLOW_LINKS) & 0077) != 0) {
+            throw new IOException("Deployment publication receipt is not private");
+        }
         Properties record = new Properties();
         try (var input = Files.newInputStream(marker, LinkOption.NOFOLLOW_LINKS)) {
             record.load(input);
@@ -127,6 +131,9 @@ final class ArchivePublication {
         boolean registryPending = pending(registry, stagedRegistry, record, "Registry");
         if (archivePending && !registryPending) {
             throw new IOException("Registry already published before its archive");
+        }
+        if (registryPending) {
+            DeploymentPackageRegistry.verifyReplacement(registry, stagedRegistry);
         }
         if (archivePending) {
             Files.move(stagedArchive, archive, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
