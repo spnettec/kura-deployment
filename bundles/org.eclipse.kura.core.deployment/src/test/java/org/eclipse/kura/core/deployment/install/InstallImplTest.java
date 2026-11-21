@@ -229,6 +229,32 @@ public class InstallImplTest {
     }
 
     @Test
+    void unavailableRegistryPreservesBothArchivesAfterFelixReturns() throws Throwable {
+        Path source = Files.writeString(this.tempDir.resolve("incoming.dp"), "candidate");
+        Path archive = Files.writeString(this.tempDir.resolve("example_1.0.0.dp"), "existing archive");
+        String rows = "example=file:/older.dp\nother=file:/unchanged.dp\n";
+        Path registry = Files.writeString(this.tempDir.resolve("dpa.properties"), rows);
+        Path original = Files.createLink(this.tempDir.resolve("retained.properties"), registry);
+        InstallImpl target = new InstallImpl(mock(CloudDeploymentHandlerV2.class), this.tempDir.toString());
+        target.setPackagesPath(this.tempDir.toString());
+        target.setDpaConfPath(registry.toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenReturn(dp);
+
+        assertThrows(IOException.class,
+                () -> TestUtil.invokePrivate(target, "installDeploymentPackageInternal", source.toFile()));
+        verify(admin).installDeploymentPackage(any());
+        assertEquals("candidate", Files.readString(source));
+        assertEquals("existing archive", Files.readString(archive));
+        assertEquals(rows, Files.readString(registry));
+        assertTrue(Files.isSameFile(original, registry));
+    }
+
+    @Test
     void existingArchiveThroughDirectoryAliasSurvivesInstallation() throws Throwable {
         Path packages = Files.createDirectory(this.tempDir.resolve("packages"));
         Path alias = Files.createSymbolicLink(this.tempDir.resolve("installed"), packages);

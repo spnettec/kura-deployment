@@ -64,34 +64,67 @@ public final class DeploymentPackageRegistry {
 
     public static void registerArchive(String filename, Charset charset, String name, Path source, Path destination,
             boolean retainSource) throws IOException {
-        Path directory = destination.toAbsolutePath().getParent();
-        Files.createDirectories(directory);
-        boolean sameFile = Files.exists(destination) && Files.isSameFile(source, destination);
-        if (!sameFile) {
-            Path staged = Files.createTempFile(directory, ".registered-dp-", ".tmp");
+        Path path = resolve(filename);
+        String url = "file:" + destination;
+        // Restarting from an already registered archive needs no write access.
+        if (sameArchive(source, destination) && url.equals(read(path, charset).getProperty(name))) {
+            return;
+        }
+        withLock(path, () -> {
+            Properties entries = read(path, charset);
+            String previous = (String) entries.setProperty(name, url);
+            boolean sameFile = sameArchive(source, destination);
+            // Keep a recovery copy for a new destination even if its row cannot be stored.
+            // Replacing an existing archive must wait until the new row is ready.
+            boolean newArchive = Files.notExists(destination, LinkOption.NOFOLLOW_LINKS);
+            if (newArchive) {
+                publishArchive(source, destination, retainSource);
+            }
+            Path staged = url.equals(previous) ? null : stageRegistry(path, entries);
             try {
-                if (retainSource) {
-                    // Distribution archives can be read-only. Give the installed copy its own private mode.
-                    try (var output = Files.newOutputStream(staged)) {
-                        Files.copy(source, output);
-                    }
-                } else {
-                    Files.copy(source, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                if (!sameFile && !newArchive) {
+                    publishArchive(source, destination, retainSource);
                 }
-                try (var archive = FileChannel.open(staged, StandardOpenOption.READ)) {
-                    archive.force(true);
-                }
-                Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                try (var parent = FileChannel.open(directory, StandardOpenOption.READ)) {
-                    parent.force(true);
+                if (staged != null) {
+                    publishRegistry(staged, path);
                 }
             } finally {
-                Files.deleteIfExists(staged);
+                if (staged != null) {
+                    Files.deleteIfExists(staged);
+                }
             }
-        }
-        update(filename, charset, name, "file:" + destination);
-        if (!retainSource && !sameFile) {
-            Files.delete(source);
+            if (!retainSource && !sameFile) {
+                Files.delete(source);
+            }
+        });
+    }
+
+    private static boolean sameArchive(Path source, Path destination) throws IOException {
+        return Files.exists(destination) && Files.isSameFile(source, destination);
+    }
+
+    private static void publishArchive(Path source, Path destination, boolean retainSource) throws IOException {
+        Path directory = destination.toAbsolutePath().getParent();
+        Files.createDirectories(directory);
+        Path staged = Files.createTempFile(directory, ".registered-dp-", ".tmp");
+        try {
+            if (retainSource) {
+                // Distribution archives can be read-only. Give the installed copy its own private mode.
+                try (var output = Files.newOutputStream(staged)) {
+                    Files.copy(source, output);
+                }
+            } else {
+                Files.copy(source, staged, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+            }
+            try (var archive = FileChannel.open(staged, StandardOpenOption.READ)) {
+                archive.force(true);
+            }
+            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try (var parent = FileChannel.open(directory, StandardOpenOption.READ)) {
+                parent.force(true);
+            }
+        } finally {
+            Files.deleteIfExists(staged);
         }
     }
 
@@ -110,25 +143,42 @@ public final class DeploymentPackageRegistry {
         if (expectedUrl == null && Objects.equals(read(path, charset).getProperty(name), url)) {
             return;
         }
+        withLock(path, () -> {
+            Properties entries = read(path, charset);
+            if (expectedUrl != null && !expectedUrl.equals(entries.getProperty(name))) {
+                throw new IOException("Deployment package registration changed: " + name);
+            }
+            Object previous = url == null ? entries.remove(name) : entries.setProperty(name, url);
+            if (!Objects.equals(previous, url)) {
+                Path staged = stageRegistry(path, entries);
+                try {
+                    publishRegistry(staged, path);
+                } finally {
+                    Files.deleteIfExists(staged);
+                }
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface RegistryEdit {
+        void run() throws IOException;
+    }
+
+    private static void withLock(Path path, RegistryEdit edit) throws IOException {
         Path lock = path.resolveSibling("." + path.getFileName() + ".lock");
         // The two bundles have separate class loaders. Serialize in-JVM lockers before taking the OS lock.
         synchronized (lock.toString().intern()) {
             try (var channel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                     LinkOption.NOFOLLOW_LINKS); var ignored = channel.lock()) {
-                Properties entries = read(path, charset);
-                if (expectedUrl != null && !expectedUrl.equals(entries.getProperty(name))) {
-                    throw new IOException("Deployment package registration changed: " + name);
-                }
-                Object previous = url == null ? entries.remove(name) : entries.setProperty(name, url);
-                if (!Objects.equals(previous, url)) {
-                    store(path, entries);
-                }
+                edit.run();
             }
         }
     }
 
-    private static void store(Path path, Properties entries) throws IOException {
+    private static Path stageRegistry(Path path, Properties entries) throws IOException {
         Path staged = Files.createTempFile(path.getParent(), ".dpa-", ".pending");
+        boolean ready = false;
         try {
             if (!Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
                 // Honor write access to the file even when its parent permits replacement.
@@ -149,12 +199,19 @@ public final class DeploymentPackageRegistry {
                 entries.store(Channels.newOutputStream(output), null);
                 output.force(true);
             }
-            Files.move(staged, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            try (var directory = FileChannel.open(path.getParent(), StandardOpenOption.READ)) {
-                directory.force(true);
-            }
+            ready = true;
+            return staged;
         } finally {
-            Files.deleteIfExists(staged);
+            if (!ready) {
+                Files.deleteIfExists(staged);
+            }
+        }
+    }
+
+    private static void publishRegistry(Path staged, Path path) throws IOException {
+        Files.move(staged, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        try (var directory = FileChannel.open(path.getParent(), StandardOpenOption.READ)) {
+            directory.force(true);
         }
     }
 }
