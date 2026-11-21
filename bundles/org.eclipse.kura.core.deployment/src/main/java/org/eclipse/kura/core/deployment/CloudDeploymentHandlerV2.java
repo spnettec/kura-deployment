@@ -138,7 +138,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
     private static volatile String pendingPackageUrl = null;
     private static DownloadImpl downloadImplementation;
-    private static UninstallImpl uninstallImplementation;
     private InstallImpl installImplementation;
 
     private CloudDeploymentHandlerV2Options componentOptions;
@@ -160,10 +159,9 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
     private DeploymentPackageDownloadOptions downloadOptions;
 
-    private boolean isInstalling = false;
-    private DeploymentPackageInstallOptions installOptions;
-
-    private String pendingUninstPackageName;
+    private volatile DeploymentPackageOptions activeMaintenance;
+    private boolean deactivated;
+    private boolean maintenanceRunning;
     private String installVerificationDir;
     private Long maxDownloadSizeBytes;
 
@@ -293,6 +291,9 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         initCloudPublisherTracking();
 
         updated(properties);
+        synchronized (this) {
+            this.deactivated = false;
+        }
     }
 
     protected void updated(Map<String, Object> properties) {
@@ -314,8 +315,14 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             this.downloaderFuture.cancel(true);
         }
 
-        if (this.installerFuture != null) {
-            this.installerFuture.cancel(true);
+        synchronized (this) {
+            this.deactivated = true;
+            if (this.installerFuture != null) {
+                this.installerFuture.cancel(true);
+            }
+            if (!this.maintenanceRunning) {
+                this.activeMaintenance = null;
+            }
         }
 
         if (nonNull(this.cloudPublisherTracker)) {
@@ -628,75 +635,41 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
 
-        this.installOptions = options;
-
+        reserveMaintenance(options, false);
         try {
-            checkHook(this.installOptions);
-        } catch (Exception ex) {
-            logger.warn(ex.getMessage());
-            throw new KuraException(KuraErrorCode.BAD_REQUEST);
-        }
-
-        final File dpFile;
-        final boolean alreadyDownloaded;
-        try {
-            dpFile = getDpDownloadFile(options);
-            alreadyDownloaded = DownloadFileUtilities.existsAsRegularFile(dpFile.toPath());
-            if (alreadyDownloaded && options.getSystemUpdate()) {
+            checkHook(options);
+            File dpFile = getDpDownloadFile(options);
+            if (!DownloadFileUtilities.existsAsRegularFile(dpFile.toPath())) {
+                throw new IOException("The requested download is absent");
+            }
+            if (options.getSystemUpdate()) {
                 this.installImplementation.checkSystemUpdatePublication(dpFile, options.getJobId());
             }
-        } catch (IOException ex) {
-            throw new KuraException(KuraErrorCode.BAD_REQUEST);
-        }
 
-        if (alreadyDownloaded && !this.isInstalling) {
-            // Check if file exists
-
-            try {
-
-                // if yes, install
-
-                final DeploymentHook hook = options.getDeploymentHook();
-                if (hook != null) {
-                    try {
-                        hook.postDownload(options.getHookRequestContext(), options.getHookProperties());
-                    } catch (Exception e) {
-                        logger.warn("DeploymentHook cancelled operation at postDownload phase");
-                        throw e;
+            DeploymentHook hook = options.getDeploymentHook();
+            if (hook != null) {
+                hook.postDownload(options.getHookRequestContext(), options.getHookProperties());
+            }
+            setNotificationPublisher(requestContext, options);
+            submitMaintenance(options, () -> {
+                try {
+                    runInstall(dpFile, options);
+                } catch (KuraException e) {
+                    logger.error("Impossible to send an exception message to the cloud platform", e);
+                    if (!options.getSystemUpdate()) {
+                        dpFile.delete();
                     }
                 }
-
-                this.isInstalling = true;
-                this.installImplementation.setOptions(options);
-
-                Map<String, String> requestProperties = requestContext.getContextProperties();
-                String notificationPublisherPid = requestProperties.get(NOTIFICATION_PUBLISHER_PID.name());
-
-                options.setNotificationPublisher(requestContext.getNotificationPublisher());
-                options.setNotificationPublisherPid(notificationPublisherPid);
-
-                this.installerFuture = executor.submit(() -> {
-                    try {
-                        installDownloadedFile(dpFile, CloudDeploymentHandlerV2.this.installOptions);
-                    } catch (KuraException e) {
-                        logger.error("Impossible to send an exception message to the cloud platform");
-                        if (dpFile != null && !options.getSystemUpdate()) {
-                            dpFile.delete();
-                        }
-                    } finally {
-                        CloudDeploymentHandlerV2.this.installOptions = null;
-                        CloudDeploymentHandlerV2.this.isInstalling = false;
-                    }
-                });
-            } catch (DeploymentHookOutcomeUncertainException e) {
-                var response = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
-                response.addMetric(KuraInstallPayload.METRIC_INSTALL_STATUS, InstallStatus.UNKNOWN.getStatusString());
-                response.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, options.getJobId());
-                return response;
-            } catch (Exception e) {
-                throw new KuraException(KuraErrorCode.BAD_REQUEST);
-            }
-        } else {
+            });
+        } catch (DeploymentHookOutcomeUncertainException e) {
+            releaseMaintenance(options);
+            var response = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
+            response.addMetric(KuraInstallPayload.METRIC_INSTALL_STATUS, InstallStatus.UNKNOWN.getStatusString());
+            response.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, options.getJobId());
+            return response;
+        } catch (Exception e) {
+            releaseMaintenance(options);
+            logger.warn("Could not schedule install for job {}", options.getJobId(), e);
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
         return new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
@@ -713,49 +686,68 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
         }
 
-        final String packageName = options.getDpName();
-
-        //
-        // We only allow one request at a time
-        if (!this.isInstalling && this.pendingUninstPackageName != null) {
-            logger.info("Another request seems still pending: {}. Checking if stale...", this.pendingUninstPackageName);
-
+        reserveMaintenance(options, false);
+        try {
+            String packageName = options.getDpName();
+            UninstallImpl uninstaller = createUninstallImpl();
+            setNotificationPublisher(requestContext, options);
+            submitMaintenance(options, () -> {
+                try {
+                    uninstaller.uninstaller(options, packageName);
+                } catch (Exception e) {
+                    uninstaller.uninstallFailedAsync(options, packageName, e);
+                }
+            });
+        } catch (Exception e) {
+            releaseMaintenance(options);
+            logger.warn("Could not schedule uninstall for job {}", options.getJobId(), e);
             throw new KuraException(KuraErrorCode.BAD_REQUEST);
-        } else {
-            logger.info("About to uninstall package {}", packageName);
-
-            try {
-                this.isInstalling = true;
-                this.pendingUninstPackageName = packageName;
-                uninstallImplementation = createUninstallImpl();
-
-                Map<String, String> requestProperties = requestContext.getContextProperties();
-                String notificationPublisherPid = requestProperties.get(NOTIFICATION_PUBLISHER_PID.name());
-
-                options.setNotificationPublisher(requestContext.getNotificationPublisher());
-                options.setNotificationPublisherPid(notificationPublisherPid);
-
-                logger.info("Uninstalling package...");
-                this.installerFuture = executor.submit(() -> {
-                    try {
-                        uninstallImplementation.uninstaller(options, packageName);
-                    } catch (Exception e) {
-                        uninstallImplementation.uninstallFailedAsync(options, packageName, e);
-                    } finally {
-                        CloudDeploymentHandlerV2.this.installOptions = null;
-                        CloudDeploymentHandlerV2.this.isInstalling = false;
-                    }
-                });
-            } catch (Exception e) {
-                logger.error("Failed to uninstall package {}: {}", packageName, e);
-
-                throw new KuraException(KuraErrorCode.BAD_REQUEST);
-            } finally {
-                this.isInstalling = false;
-                this.pendingUninstPackageName = null;
-            }
         }
         return new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
+    }
+
+    private void setNotificationPublisher(RequestHandlerContext context, DeploymentPackageOptions options) {
+        options.setNotificationPublisher(context.getNotificationPublisher());
+        options.setNotificationPublisherPid(context.getContextProperties().get(NOTIFICATION_PUBLISHER_PID.name()));
+    }
+
+    private synchronized void reserveMaintenance(DeploymentPackageOptions options, boolean running) throws KuraException {
+        if (this.deactivated || this.activeMaintenance != null) {
+            throw new KuraException(KuraErrorCode.BAD_REQUEST);
+        }
+        this.activeMaintenance = options;
+        this.maintenanceRunning = running;
+    }
+
+    private synchronized void submitMaintenance(DeploymentPackageOptions options, Runnable work) throws KuraException {
+        if (this.activeMaintenance != options) {
+            throw new KuraException(KuraErrorCode.BAD_REQUEST);
+        }
+        this.installerFuture = executor.submit(() -> {
+            if (!startMaintenance(options)) {
+                return;
+            }
+            try {
+                work.run();
+            } finally {
+                releaseMaintenance(options);
+            }
+        });
+    }
+
+    private synchronized boolean startMaintenance(DeploymentPackageOptions options) {
+        if (this.activeMaintenance != options) {
+            return false;
+        }
+        this.maintenanceRunning = true;
+        return true;
+    }
+
+    private synchronized void releaseMaintenance(DeploymentPackageOptions options) {
+        if (this.activeMaintenance == options) {
+            this.maintenanceRunning = false;
+            this.activeMaintenance = null;
+        }
     }
 
     private KuraPayload doExecStartStopBundle(boolean start, String bundleId) throws KuraException {
@@ -802,8 +794,8 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
     private KuraPayload doGetInstall() {
         KuraResponsePayload respPayload = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
-        if (this.isInstalling) {
-            this.installImplementation.installInProgressSyncMessage(respPayload);
+        if (this.activeMaintenance instanceof DeploymentPackageInstallOptions options) {
+            this.installImplementation.installInProgressSyncMessage(respPayload, options);
         } else {
             this.installImplementation.installIdleSyncMessage(respPayload);
         }
@@ -921,6 +913,20 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
     }
 
     public void installDownloadedFile(File dpFile, DeploymentPackageInstallOptions options) throws KuraException {
+        try {
+            reserveMaintenance(options, true);
+        } catch (KuraException busy) {
+            this.installImplementation.installFailedAsync(options, dpFile.getName(), busy);
+            return;
+        }
+        try {
+            runInstall(dpFile, options);
+        } finally {
+            releaseMaintenance(options);
+        }
+    }
+
+    private void runInstall(File dpFile, DeploymentPackageInstallOptions options) throws KuraException {
         try {
             if (options.getSystemUpdate()) {
                 this.installImplementation.installSh(options, dpFile);

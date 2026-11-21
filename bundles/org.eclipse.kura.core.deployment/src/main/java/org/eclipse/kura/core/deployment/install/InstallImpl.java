@@ -199,10 +199,14 @@ public class InstallImpl {
     }
 
     public void installInProgressSyncMessage(KuraResponsePayload respPayload) {
+        installInProgressSyncMessage(respPayload, this.options);
+    }
+
+    public void installInProgressSyncMessage(KuraResponsePayload respPayload, DeploymentPackageInstallOptions options) {
         respPayload.setTimestamp(new Date());
         respPayload.addMetric(KuraInstallPayload.METRIC_INSTALL_STATUS, InstallStatus.IN_PROGRESS.getStatusString());
-        respPayload.addMetric(KuraInstallPayload.METRIC_DP_NAME, this.options.getDpName());
-        respPayload.addMetric(KuraInstallPayload.METRIC_DP_VERSION, this.options.getDpVersion());
+        respPayload.addMetric(KuraInstallPayload.METRIC_DP_NAME, options.getDpName());
+        respPayload.addMetric(KuraInstallPayload.METRIC_DP_VERSION, options.getDpVersion());
     }
 
     public void installIdleSyncMessage(KuraResponsePayload respPayload) {
