@@ -18,6 +18,7 @@ public enum UninstallStatus {
     IN_PROGRESS("IN_PROGRESS"),
     COMPLETED("COMPLETED"),
     FAILED("FAILED"),
+    UNKNOWN("UNKNOWN"),
     ALREADY_DONE("ALREADY DONE");
 
     private final String status;

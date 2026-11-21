@@ -55,6 +55,8 @@ import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackage;
 import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackages;
 import org.eclipse.kura.data.DataTransportService;
 import org.eclipse.kura.deployment.hook.DeploymentHook;
+import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt.Outcome;
+import org.eclipse.kura.core.deployment.uninstall.KuraUninstallPayload;
 import org.eclipse.kura.marshalling.Marshaller;
 import org.eclipse.kura.message.KuraPayload;
 import org.eclipse.kura.message.KuraResponsePayload;
@@ -385,6 +387,23 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             resPayload = doGetDownload();
         } else if (resources.get(0).equals(RESOURCE_INSTALL)) {
             resPayload = doGetInstall();
+        } else if (resources.get(0).equals(RESOURCE_UNINSTALL)) {
+            var options = new DeploymentPackageUninstallOptions(reqMessage.getPayload());
+            options.setClientId(this.dataTransportService.getClientId());
+            setNotificationPublisher(requestContext, options);
+            try {
+                Outcome outcome = this.installImplementation.uninstallReceipt(options).inspect();
+                if (outcome == Outcome.ABSENT) {
+                    throw new KuraException(KuraErrorCode.NOT_FOUND);
+                }
+                var result = new KuraResponsePayload(KuraResponsePayload.RESPONSE_CODE_OK);
+                result.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, options.getJobId());
+                result.addMetric(DeploymentPackageOptions.METRIC_DP_NAME, options.getDpName());
+                result.addMetric(KuraUninstallPayload.METRIC_UNINSTALL_STATUS, outcome.name());
+                resPayload = result;
+            } catch (IOException mismatch) {
+                throw KuraException.internalError(mismatch);
+            }
         } else if (resources.get(0).equals(RESOURCE_PACKAGES)) {
             resPayload = doGetPackages();
         } else if (resources.get(0).equals(RESOURCE_BUNDLES)) {

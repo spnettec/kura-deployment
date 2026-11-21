@@ -441,6 +441,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             if (dp != null) {
                 String sUrl = readDeployedPackages().getProperty(name);
                 Path archive = Path.of(new URI(sUrl));
+                DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
                 dp.uninstall();
                 DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, Charset.defaultCharset(), name, sUrl);
                 if (!Files.deleteIfExists(archive)) {
@@ -530,7 +531,11 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     private DeploymentPackage installDeploymentPackageInternal(String urlSpec, boolean preserveRegisteredArchive)
             throws DeploymentException, IOException, GeneralSecurityException, URISyntaxException {
-        DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        if (preserveRegisteredArchive) {
+            DeploymentPackageRegistry.admitRegisteredStartup(this.dpaConfPath, Charset.defaultCharset(), this.packagesPath, urlSpec);
+        } else {
+            DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        }
         URL url = new URI(urlSpec).toURL();
         File dpFile = null;
         final boolean download = !"file".equals(url.getProtocol());

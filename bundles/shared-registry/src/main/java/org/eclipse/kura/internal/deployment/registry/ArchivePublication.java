@@ -34,12 +34,12 @@ final class ArchivePublication {
         return registry.resolveSibling("." + registry.getFileName() + ".publication");
     }
 
-    private static String key(Path path) throws IOException {
+    static String key(Path path) throws IOException {
         return Objects.requireNonNull(Files.readAttributes(path, BasicFileAttributes.class,
                 LinkOption.NOFOLLOW_LINKS).fileKey()).toString();
     }
 
-    private static String identity(Path file) throws IOException {
+    static String identity(Path file) throws IOException {
         BasicFileAttributes attr;
         try {
             attr = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);

@@ -27,7 +27,7 @@ public final class DeploymentPackageRegistry {
     private DeploymentPackageRegistry() {
     }
 
-    private static Path resolve(String filename) throws IOException {
+    static Path resolve(String filename) throws IOException {
         if (filename == null || filename.isEmpty()) {
             throw new IOException("Deployment package registry path is missing");
         }
@@ -54,6 +54,33 @@ public final class DeploymentPackageRegistry {
         }
     }
 
+    /** A durable uninstall only permits startup reads of the other original registered archives. */
+    public static void admitRegisteredStartup(String filename, Charset charset, String packages, String url)
+            throws IOException {
+        Path path = resolve(filename);
+        Properties pending = CloudUninstallReceipt.pending(path, Path.of(packages));
+        if (pending == null) {
+            requireNoPendingPublication(filename);
+            return;
+        }
+        Properties entries = read(path, charset);
+        if (!entries.containsValue(url) || url.equals(entries.getProperty(pending.getProperty("name")))
+                || url.equals(pending.getProperty("url"))) {
+            throw new IOException("Uninstall outcome is unknown for the original registered package");
+        }
+        Path input = Path.of(java.net.URI.create(url)).toRealPath();
+        if (!input.getParent().equals(Path.of(packages).toRealPath()) || !Files.isRegularFile(input, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Unexpected registered startup archive");
+        }
+        try (var jar = new java.util.jar.JarFile(input.toFile())) {
+            var manifest = jar.getManifest();
+            String name = manifest == null ? null : manifest.getMainAttributes().getValue("DeploymentPackage-SymbolicName");
+            if (name == null || name.equals(pending.getProperty("name")) || !url.equals(entries.getProperty(name))) {
+                throw new IOException("Startup archive does not match its original package");
+            }
+        }
+    }
+
     public static Properties read(String filename, Charset charset) throws IOException {
         return read(filename, charset, null);
     }
@@ -63,6 +90,9 @@ public final class DeploymentPackageRegistry {
         Path receipt = ArchivePublication.receipt(path);
         Properties entries = read(path, charset);
         while (!Files.notExists(receipt, LinkOption.NOFOLLOW_LINKS)) {
+            if (packages != null && CloudUninstallReceipt.pending(path, Path.of(packages)) != null) {
+                return entries;
+            }
             withLock(path, () -> ArchivePublication.recover(path, packages == null ? null : Path.of(packages)));
             entries = read(path, charset);
         }
@@ -81,7 +111,7 @@ public final class DeploymentPackageRegistry {
         withLock(path, () -> ArchivePublication.recover(path, packages, receiptSha256));
     }
 
-    private static Properties read(Path path, Charset charset) throws IOException {
+    static Properties read(Path path, Charset charset) throws IOException {
         Properties entries = new Properties();
         if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
             return entries;
@@ -223,11 +253,11 @@ public final class DeploymentPackageRegistry {
     }
 
     @FunctionalInterface
-    private interface RegistryEdit {
+    interface RegistryEdit {
         void run() throws IOException;
     }
 
-    private static void withLock(Path path, RegistryEdit edit) throws IOException {
+    static void withLock(Path path, RegistryEdit edit) throws IOException {
         Path lock = path.resolveSibling("." + path.getFileName() + ".lock");
         // The two bundles have separate class loaders. Serialize in-JVM lockers before taking the OS lock.
         synchronized (lock.toString().intern()) {
@@ -238,7 +268,7 @@ public final class DeploymentPackageRegistry {
         }
     }
 
-    private static void store(Path path, Properties entries) throws IOException {
+    static void store(Path path, Properties entries) throws IOException {
         Path staged = stageRegistry(path, entries);
         try {
             publishRegistry(staged, path);

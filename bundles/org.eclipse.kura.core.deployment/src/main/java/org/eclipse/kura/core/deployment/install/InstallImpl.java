@@ -29,6 +29,8 @@ import java.nio.file.StandardOpenOption;
 import java.util.Date;
 import java.util.Properties;
 
+import org.eclipse.kura.core.deployment.uninstall.DeploymentPackageUninstallOptions;
+import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt;
 import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraException;
@@ -96,6 +98,13 @@ public class InstallImpl {
 
     public String getVerificationDirectory() {
         return this.installVerifDir;
+    }
+
+    public CloudUninstallReceipt uninstallReceipt(
+            DeploymentPackageUninstallOptions options) throws IOException {
+        return new CloudUninstallReceipt(this.dpaConfPath, this.packagesPath,
+                options.getJobId(), options.getDpName(), options.getClientId(), options.getRequestClientId(),
+                options.getNotificationPublisherPid());
     }
 
     public Properties getDeployedPackages() {
