@@ -64,6 +64,7 @@ public final class DeploymentPackageRegistry {
 
     public static void registerArchive(String filename, Charset charset, String name, Path source, Path destination,
             boolean retainSource) throws IOException {
+        Files.createDirectories(destination.toAbsolutePath().getParent());
         Path path = resolve(filename);
         String url = "file:" + destination;
         // Restarting from an already registered archive needs no write access.
@@ -105,7 +106,6 @@ public final class DeploymentPackageRegistry {
 
     private static void publishArchive(Path source, Path destination, boolean retainSource) throws IOException {
         Path directory = destination.toAbsolutePath().getParent();
-        Files.createDirectories(directory);
         Path staged = Files.createTempFile(directory, ".registered-dp-", ".tmp");
         try {
             if (retainSource) {

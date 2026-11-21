@@ -33,11 +33,13 @@ import java.io.FileNotFoundException;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 
 import org.eclipse.kura.KuraException;
+import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.cloudconnection.publisher.CloudNotificationPublisher;
 import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.InstallStatus;
@@ -252,6 +254,23 @@ public class InstallImplTest {
         assertEquals("existing archive", Files.readString(archive));
         assertEquals(rows, Files.readString(registry));
         assertTrue(Files.isSameFile(original, registry));
+    }
+
+    @Test
+    void firstPublicationCreatesTheSharedPackageAndRegistryDirectory() throws Exception {
+        Path directory = this.tempDir.resolve("packages");
+        Path registry = directory.resolve("dpa.properties");
+        Path source = Files.writeString(this.tempDir.resolve("source.dp"), "initial archive");
+        Path destination = directory.resolve("example_1.0.0.dp");
+        DeploymentPackageRegistry.registerArchive(registry.toString(), StandardCharsets.ISO_8859_1, "example", source, destination, false);
+
+        assertEquals("initial archive", Files.readString(destination));
+        assertFalse(Files.exists(source));
+        Properties rows = new Properties();
+        try (var in = Files.newInputStream(registry)) {
+            rows.load(in);
+        }
+        assertEquals("file:" + destination, rows.getProperty("example"));
     }
 
     @Test
