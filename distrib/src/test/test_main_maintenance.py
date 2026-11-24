@@ -94,6 +94,30 @@ class MainMaintenanceTest(unittest.TestCase):
             self.assertFalse(gate.GENERATOR.exists())
             self.assertFalse(gate.GENERATED_ASSERTION.exists())
 
+    def test_replace_fences_main_before_the_vendor_unit_exists(self):
+        parent = gate.STORE.parent / 'new-install'
+        store = parent / 'state'
+        with patch.multiple(gate, STORE=store, RECEIPT=store / 'transition.json',
+                            SWITCH=store / 'assertion.json'), patch.object(
+                                gate, 'main_state', return_value='not-found') as main:
+            gate.begin('remove')
+            self.assertFalse(parent.exists())
+            real_run = subprocess.run
+            with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(
+                    gate.subprocess, 'run',
+                    side_effect=lambda args, **kwargs: self.busctl()
+                    if args[0] == '/usr/bin/busctl' else real_run(args, **kwargs)):
+                gate.begin('replace')
+                self.assertEqual(0o755, parent.stat().st_mode & 0o777)
+                original = gate.read_state()
+                self.assertEqual(gate.ASSERTION, gate.GENERATED_ASSERTION.read_bytes())
+                main.return_value = 'loaded'
+                gate.begin('replace')
+                self.assertEqual(original, gate.read_state())
+                gate.release({'replace'})
+                self.assertFalse(gate.RECEIPT.exists())
+                self.assertFalse(gate.GENERATED_ASSERTION.exists())
+
     def test_migration_interruption_keeps_original_and_reloads_same_switch(self):
         original = self.legacy()
         before = gate.RECEIPT.read_bytes()

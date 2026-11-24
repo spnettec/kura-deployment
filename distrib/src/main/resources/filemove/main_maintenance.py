@@ -332,7 +332,17 @@ def begin(action):
         return
     initial = main_state()
     if initial == 'not-found' and not os.path.lexists(RECEIPT):
-        return
+        if action != 'replace':
+            return
+        # Core can be unpacked without a vendor unit. Arm the generator before
+        # Core publishes that unit so it is fenced when it first becomes loadable.
+        parent = STORE.parent
+        root_directory(parent.parent)
+        previous_umask = os.umask(0o022)
+        try:
+            parent.mkdir(mode=0o755, exist_ok=True)
+        finally:
+            os.umask(previous_umask)
     root_directory(SYSTEM)
     with locked_store():
         row = read_state()
