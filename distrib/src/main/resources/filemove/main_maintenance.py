@@ -20,6 +20,7 @@ SYSTEM = Path('/run/systemd/system')
 STORE = Path('/opt/eclipse/kura-deployment-main-gate')
 RECEIPT = STORE / 'transition.json'
 SWITCH = STORE / 'assertion.json'
+ARCHIVE_PUBLICATION = Path('/opt/eclipse/kura/packages/.dpa.properties.publication')
 MASK = SYSTEM / UNIT
 GENERATOR_DIRECTORY = Path('/etc/systemd/system-generators')
 GENERATOR = GENERATOR_DIRECTORY / 'kura-deployment-main-transition'
@@ -68,6 +69,16 @@ def main_state():
     require(rows['ActiveState'] in ('inactive', 'failed') and rows['MainPID'] == rows['ControlPID'] == '0'
             and not rows['Job'], 'the installed Main must be inactive before changing Deployment code')
     return rows['LoadState']
+
+
+def check_archive_publication():
+    # An unpublished registry replacement depends on the installed Deployment
+    # bundle to settle it at Main startup. Retain the original files on refusal.
+    try:
+        ARCHIVE_PUBLICATION.lstat()
+    except FileNotFoundError:
+        return
+    raise Refused('Finish the original deployment package publication before changing Deployment')
 
 
 def identity():
@@ -328,6 +339,7 @@ def activate_legacy(row):
 
 def begin(action):
     require(action in ROOT_ACTIONS, 'invalid Deployment maintenance action')
+    check_archive_publication()
     if not SYSTEM.is_dir():
         return
     initial = main_state()
@@ -347,6 +359,7 @@ def begin(action):
     with locked_store():
         row = read_state()
         main_state()
+        check_archive_publication()
         if row is None:
             row = create_generator_intent(action)
         else:
@@ -403,8 +416,11 @@ if __name__ == '__main__':
         require(os.geteuid() == 0, 'Deployment package Main maintenance requires local Root')
         command, *arguments = sys.argv[1:]
         if command == 'check' and not arguments:
+            check_archive_publication()
             if SYSTEM.is_dir():
                 main_state()
+        elif command == 'check-archive-publication' and not arguments:
+            check_archive_publication()
         elif command == 'begin' and len(arguments) == 1:
             begin(arguments[0])
         elif command == 'release' and arguments and set(arguments) <= ROOT_ACTIONS:

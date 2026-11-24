@@ -11,18 +11,23 @@
 
 set -o pipefail
 
-release_main() {
-    /usr/bin/python3 -I -B - release "$@" <<'KURA_DEPLOYMENT_MAIN_GATE'
+main_gate() {
+    /usr/bin/python3 -I -B - "$@" <<'KURA_DEPLOYMENT_MAIN_GATE'
 @KURA_DEPLOYMENT_MAIN_GATE@
 KURA_DEPLOYMENT_MAIN_GATE
 }
 
 case "$1" in
     remove|purge|disappear) ;;
-    abort-install|abort-upgrade) release_main replace; exit $? ;;
+    abort-install|abort-upgrade) main_gate release replace; exit $? ;;
     upgrade|failed-upgrade) exit 0 ;;
     *) exit 0 ;;
 esac
+
+if [ "$1" = purge ]; then
+    # Purge after an earlier remove does not invoke prerm again.
+    main_gate check-archive-publication || exit 1
+fi
 
 LOG=/var/log/kura_deployment_remove_$(date +%Y%m%d%H%M).log
 # Payload scripts have already been removed by dpkg. This is the same bounded
@@ -142,5 +147,5 @@ fi
 
 
 case "$1" in
-    remove|purge|disappear) release_main remove deconfigure replace ;;
+    remove|purge|disappear) main_gate release remove deconfigure replace ;;
 esac

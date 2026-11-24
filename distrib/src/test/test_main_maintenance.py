@@ -32,6 +32,7 @@ class MainMaintenanceTest(unittest.TestCase):
         for path in (system, self.early):
             path.mkdir()
         values = dict(STORE=store, RECEIPT=store / 'transition.json', SWITCH=store / 'assertion.json',
+                      ARCHIVE_PUBLICATION=base / '.dpa.properties.publication',
                       SYSTEM=system, MASK=system / gate.UNIT, GENERATOR_DIRECTORY=generator,
                       GENERATOR=generator / 'transition', GENERATED_MASK=self.early / gate.UNIT,
                       GENERATED_ASSERTION=assertion)
@@ -93,6 +94,23 @@ class MainMaintenanceTest(unittest.TestCase):
             gate.release({'replace'})
             self.assertFalse(gate.GENERATOR.exists())
             self.assertFalse(gate.GENERATED_ASSERTION.exists())
+
+    def test_pending_archive_publication_refuses_before_creating_transition(self):
+        marker = gate.ARCHIVE_PUBLICATION
+        marker.write_bytes(b'phase=returned\n')
+        original = marker.lstat()
+        for action in ('remove', 'replace', 'deconfigure'):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(gate.Refused, 'original deployment package publication'):
+                    gate.begin(action)
+                self.assertFalse(gate.STORE.exists())
+                self.assertFalse(gate.GENERATOR.exists())
+                self.assertEqual(original.st_ino, marker.lstat().st_ino)
+                self.assertEqual(b'phase=returned\n', marker.read_bytes())
+        marker.unlink()
+        marker.symlink_to('missing-original')
+        with self.assertRaisesRegex(gate.Refused, 'original deployment package publication'):
+            gate.check_archive_publication()
 
     def test_replace_fences_main_before_the_vendor_unit_exists(self):
         parent = gate.STORE.parent / 'new-install'
