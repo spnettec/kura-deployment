@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: EPL-2.0
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+
+SOURCE = (Path(__file__).resolve().parents[1] / 'main/resources/filemove/main_maintenance.py')
+spec = importlib.util.spec_from_file_location('deployment_main_maintenance', SOURCE)
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'requires Root-owned maintainer state')
+class MainMaintenanceTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir='/var/lib')
+        self.addCleanup(directory.cleanup)
+        base = Path(directory.name)
+        store = base / 'state'
+        system = base / 'system'
+        generator = base / 'generators'
+        self.early = base / 'early'
+        assertion = self.early / (gate.UNIT + '.d') / gate.GENERATED_ASSERTION.name
+        for path in (system, self.early):
+            path.mkdir()
+        values = dict(STORE=store, RECEIPT=store / 'transition.json', SWITCH=store / 'assertion.json',
+                      SYSTEM=system, MASK=system / gate.UNIT, GENERATOR_DIRECTORY=generator,
+                      GENERATOR=generator / 'transition', GENERATED_MASK=self.early / gate.UNIT,
+                      GENERATED_ASSERTION=assertion)
+        self.fake_root = '149:499:' + 'a' * 64
+        patcher = patch.multiple(gate, **values)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name, value in (
+            ('identity', self.fake_root),
+            ('main_state', 'loaded'),
+        ):
+            patcher = patch.object(gate, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def reload(self):
+        shutil.rmtree(self.early)
+        self.early.mkdir()
+        if gate.GENERATOR.exists():
+            subprocess.run(['/bin/sh', str(gate.GENERATOR), str(self.early), str(self.early), str(self.early)], check=True)
+
+    def manager(self, *args):
+        if args == ('daemon-reload',):
+            self.reload()
+            return ''
+        self.assertEqual(('show', '--all', '--property=DropInPaths,NeedDaemonReload', gate.UNIT), args)
+        return f'DropInPaths={gate.GENERATED_ASSERTION}\nNeedDaemonReload=no\n'
+
+    def busctl(self, *args, **kwargs):
+        return types.SimpleNamespace(stdout=json.dumps({'type': 'a(sbbsi)',
+            'data': [['AssertPathExists', False, True, '/', 0]]}).encode())
+
+    def legacy(self):
+        gate.GENERATOR_DIRECTORY.mkdir()
+        anchor = gate.GENERATOR_DIRECTORY / ('.kura-deployment-' + 'b' * 32)
+        content = gate.generator_content(anchor.name)
+        anchor.write_bytes(content)
+        anchor.chmod(0o755)
+        inode = anchor.stat()
+        original = dict(schema=2, root=self.fake_root, action='replace', anchor=anchor.name,
+                        device=inode.st_dev, inode=inode.st_ino, sha256=hashlib.sha256(content).hexdigest())
+        os.link(anchor, gate.GENERATOR)
+        self.reload()
+        with gate.locked_store():
+            gate.persist(gate.RECEIPT, original)
+        return original
+
+    def test_fresh_transition_consumes_only_its_own_assertion(self):
+        real_run = subprocess.run
+        with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(gate.subprocess, 'run',
+                side_effect=lambda args, **kwargs: self.busctl() if args[0] == '/usr/bin/busctl' else real_run(args, **kwargs)):
+            gate.begin('replace')
+            row = gate.read_state()
+            self.assertEqual(3, row['schema'])
+            self.assertEqual(gate.ASSERTION, gate.GENERATED_ASSERTION.read_bytes())
+            self.assertTrue(gate.original_generator(gate.GENERATOR, row))
+            gate.release({'remove'})
+            self.assertTrue(gate.GENERATED_ASSERTION.exists())
+            gate.release({'replace'})
+            self.assertFalse(gate.GENERATOR.exists())
+            self.assertFalse(gate.GENERATED_ASSERTION.exists())
+
+    def test_migration_interruption_keeps_original_and_reloads_same_switch(self):
+        original = self.legacy()
+        before = gate.RECEIPT.read_bytes()
+        # Interrupt after publication of the new active generator, before PID 1
+        # has reloaded. The old effective mask still exists at this point.
+        with patch.object(gate, 'systemctl', side_effect=InterruptedError('reload')):
+            with self.assertRaises(InterruptedError):
+                gate.begin('replace')
+        handoff = gate.read_switch(original)
+        inode = gate.GENERATOR.stat().st_ino
+        self.assertTrue(gate.GENERATED_MASK.is_symlink())
+        self.assertTrue(gate.original_generator(gate.GENERATOR, handoff))
+        self.assertTrue(gate.original_generator(gate.GENERATOR_DIRECTORY / original['anchor'], original))
+        real_run = subprocess.run
+        with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(gate.subprocess, 'run',
+                side_effect=lambda args, **kwargs: self.busctl() if args[0] == '/usr/bin/busctl' else real_run(args, **kwargs)):
+            gate.begin('replace')
+            self.assertFalse(gate.GENERATED_MASK.is_symlink())
+            self.assertEqual(before, gate.RECEIPT.read_bytes())
+            self.assertEqual(inode, gate.GENERATOR.stat().st_ino)
+            self.assertEqual(handoff, gate.read_switch(original))
+            gate.release({'replace'})
+            self.assertFalse(gate.RECEIPT.exists())
+            self.assertFalse(gate.SWITCH.exists())
+
+    def test_switch_rejects_a_foreign_generator_before_changing_original(self):
+        original = self.legacy()
+        gate.GENERATOR.unlink()
+        gate.GENERATOR.write_bytes(gate.generator_content(original['anchor']))
+        inode = gate.GENERATOR.stat().st_ino
+        with self.assertRaisesRegex(gate.Refused, 'independent Main generator'):
+            gate.begin('replace')
+        self.assertEqual(inode, gate.GENERATOR.stat().st_ino)
+        self.assertEqual(original, gate.read_state())
+        self.assertFalse(gate.SWITCH.exists())
+
+    def test_loaded_dropin_without_effective_assertion_is_rejected(self):
+        gate.GENERATED_ASSERTION.parent.mkdir()
+        gate.GENERATED_ASSERTION.write_bytes(gate.ASSERTION)
+        value = types.SimpleNamespace(stdout=b'{"type":"a(sbbsi)","data":[]}')
+        with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(gate.subprocess, 'run', return_value=value):
+            with self.assertRaisesRegex(gate.Refused, 'effective Main assertion'):
+                gate.check_assertion()
+
+
+if __name__ == '__main__':
+    unittest.main()
