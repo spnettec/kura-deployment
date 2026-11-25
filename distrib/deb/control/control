@@ -1,5 +1,5 @@
 Package: [[package.name]]
-Version: [[version]]-[[package.revision]]
+Version: [[package.version]]-[[package.revision]]
 Section: admin
 Priority: optional
 Pre-Depends: kura-core-osgi-api2
