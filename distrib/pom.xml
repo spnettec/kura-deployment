@@ -74,7 +74,7 @@
             <properties>
                 <maven.build.timestamp.format>yyyyMMddHHmm</maven.build.timestamp.format>
                 <package.snapshot>git${maven.build.timestamp}.${git.commit.id.abbrev}</package.snapshot>
-                <package.version>${release.version}~${package.snapshot}</package.version>
+                <package.version>${release.version}+api2~${package.snapshot}</package.version>
                 <package.revision>1</package.revision>
             </properties>
         </profile>
@@ -87,7 +87,7 @@
                 </property>
             </activation>
             <properties>
-                <package.version>${release.version}</package.version>
+                <package.version>${release.version}+api2</package.version>
                 <package.revision>1</package.revision>
             </properties>
             <build>
