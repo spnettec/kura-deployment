@@ -10,8 +10,15 @@ case "$1" in
         /usr/bin/python3 -I -B "$broker" quiesce "$1"
         exec /usr/bin/python3 -I -B "$gate" begin "$1"
         ;;
-    upgrade|failed-upgrade)
+    upgrade)
         /usr/bin/python3 -I -B "$gate" check
         exec /usr/bin/python3 -I -B "$broker" quiesce upgrade
+        ;;
+    failed-upgrade)
+        /usr/bin/python3 -I -B "$gate" check
+        # The installed broker predates the deconfigure-to-upgrade handoff.
+        exec /usr/bin/python3 -I -B - quiesce upgrade <<'KURA_FILEMOVE_BROKER'
+@KURA_FILEMOVE_BROKER@
+KURA_FILEMOVE_BROKER
         ;;
 esac

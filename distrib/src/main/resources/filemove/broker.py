@@ -589,7 +589,8 @@ def begin_maintenance(action):
                 fence.update(schema=2, runtimeMask=runtime_mask_identity())
             write_record(journal, FENCE, fence)
         else:
-            require(fence['action'] == action, 'different original FileMove package action is pending')
+            require(fence['action'] == action or (fence['action'], action) == ('deconfigure', 'upgrade'),
+                    'different original FileMove package action is pending')
     if MANAGER.is_dir():
         systemctl('stop', FILEMOVE_SOCKET, FILEMOVE_SERVICE)
         if action == 'remove' and fence['enabled'] != 'masked-runtime':

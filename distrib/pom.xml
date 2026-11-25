@@ -165,7 +165,7 @@
                         </configuration>
                     </execution>
                     <execution>
-                        <id>embed-deployment-main-gate</id>
+                        <id>prepare-deployment-control</id>
                         <phase>generate-resources</phase>
                         <goals><goal>run</goal></goals>
                         <configuration>
@@ -180,6 +180,10 @@
                                     <include name="preinst"/>
                                     <include name="postrm"/>
                                 </replace>
+                                <loadfile property="deployment.filemove.broker"
+                                          srcFile="${project.basedir}/src/main/resources/filemove/broker.py"/>
+                                <replace file="${project.build.directory}/debian-control/prerm"
+                                         token="@KURA_FILEMOVE_BROKER@" value="${deployment.filemove.broker}"/>
                                 <chmod dir="${project.build.directory}/debian-control" perm="755"
                                        includes="preinst,postinst,prerm,postrm"/>
                             </target>
