@@ -16,6 +16,9 @@ SOURCE = (Path(__file__).resolve().parents[1] / 'main/resources/filemove/main_ma
 spec = importlib.util.spec_from_file_location('deployment_main_maintenance', SOURCE)
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+broker_spec = importlib.util.spec_from_file_location('deployment_filemove', SOURCE.with_name('broker.py'))
+broker = importlib.util.module_from_spec(broker_spec)
+broker_spec.loader.exec_module(broker)
 
 
 @unittest.skipUnless(os.geteuid() == 0, 'requires Root-owned maintainer state')
@@ -112,6 +115,37 @@ class MainMaintenanceTest(unittest.TestCase):
         with self.assertRaisesRegex(gate.Refused, 'original deployment package publication'):
             gate.check_archive_publication()
 
+    def test_deconfigure_keeps_the_original_main_assertion_during_replacement(self):
+        real_run = subprocess.run
+        with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(
+                gate.subprocess, 'run', side_effect=lambda args, **kwargs: self.busctl()
+                if args[0] == '/usr/bin/busctl' else real_run(args, **kwargs)):
+            gate.begin('deconfigure')
+            original = gate.RECEIPT.read_bytes()
+            inode = gate.GENERATOR.stat().st_ino
+            gate.ARCHIVE_PUBLICATION.write_text('phase=returned\n')
+            with self.assertRaisesRegex(gate.Refused, 'original deployment package publication'):
+                gate.begin('replace')
+            gate.ARCHIVE_PUBLICATION.unlink()
+            gate.begin('replace')
+            self.assertEqual(original, gate.RECEIPT.read_bytes())
+            self.assertEqual(inode, gate.GENERATOR.stat().st_ino)
+            self.assertEqual(gate.ASSERTION, gate.GENERATED_ASSERTION.read_bytes())
+            gate.release({'replace', 'deconfigure'})
+            self.assertFalse(gate.RECEIPT.exists())
+            self.assertFalse(gate.GENERATED_ASSERTION.exists())
+
+    def test_remove_main_assertion_never_admits_replacement(self):
+        real_run = subprocess.run
+        with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(
+                gate.subprocess, 'run', side_effect=lambda args, **kwargs: self.busctl()
+                if args[0] == '/usr/bin/busctl' else real_run(args, **kwargs)):
+            gate.begin('remove')
+            original = gate.RECEIPT.read_bytes()
+            with self.assertRaisesRegex(gate.Refused, 'different original Deployment Main transition'):
+                gate.begin('replace')
+            self.assertEqual(original, gate.RECEIPT.read_bytes())
+
     def test_replace_fences_main_before_the_vendor_unit_exists(self):
         parent = gate.STORE.parent / 'new-install'
         store = parent / 'state'
@@ -179,6 +213,34 @@ class MainMaintenanceTest(unittest.TestCase):
         with patch.object(gate, 'systemctl', side_effect=self.manager), patch.object(gate.subprocess, 'run', return_value=value):
             with self.assertRaisesRegex(gate.Refused, 'effective Main assertion'):
                 gate.check_assertion()
+
+
+@unittest.skipUnless(os.geteuid() == 0, 'requires Root-owned maintainer state')
+class FileMovePackageMaintenanceTest(unittest.TestCase):
+    def test_upgrade_preserves_deconfigure_and_refuses_remove(self):
+        with tempfile.TemporaryDirectory(dir='/var/lib') as directory:
+            journal = Path(directory)
+            (journal / broker.LOCK).touch(mode=0o600)
+            fence = journal / broker.FENCE
+            with patch.multiple(broker, JOURNAL=journal, MANAGER=journal / 'no-manager'), patch.object(
+                    broker, 'root_identity', return_value='original-root') as identity:
+                broker.begin_maintenance('deconfigure')
+                original = fence.read_bytes()
+                inode = fence.stat().st_ino
+                identity.return_value = 'different-root'
+                with self.assertRaisesRegex(broker.Refused, 'FileMove maintenance pairing differs'):
+                    broker.begin_maintenance('upgrade')
+                identity.return_value = 'original-root'
+                broker.begin_maintenance('upgrade')
+                self.assertEqual(original, fence.read_bytes())
+                self.assertEqual(inode, fence.stat().st_ino)
+                broker.finish_maintenance()
+                self.assertFalse(fence.exists())
+                broker.begin_maintenance('remove')
+                original = fence.read_bytes()
+                with self.assertRaisesRegex(broker.Refused, 'different original FileMove package action'):
+                    broker.begin_maintenance('upgrade')
+                self.assertEqual(original, fence.read_bytes())
 
 
 if __name__ == '__main__':

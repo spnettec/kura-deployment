@@ -74,7 +74,7 @@
             <properties>
                 <maven.build.timestamp.format>yyyyMMddHHmmss</maven.build.timestamp.format>
                 <package.snapshot>git${maven.build.timestamp}.${git.commit.id.abbrev}</package.snapshot>
-                <package.version>${release.version}~${package.snapshot}</package.version>
+                <package.version>${release.version}+api2~${package.snapshot}</package.version>
                 <package.revision>1</package.revision>
             </properties>
         </profile>
@@ -87,7 +87,7 @@
                 </property>
             </activation>
             <properties>
-                <package.version>${release.version}</package.version>
+                <package.version>${release.version}+api2</package.version>
                 <package.revision>1</package.revision>
             </properties>
             <build>
@@ -165,7 +165,7 @@
                         </configuration>
                     </execution>
                     <execution>
-                        <id>embed-deployment-main-gate</id>
+                        <id>prepare-deployment-control</id>
                         <phase>generate-resources</phase>
                         <goals><goal>run</goal></goals>
                         <configuration>
@@ -180,6 +180,10 @@
                                     <include name="preinst"/>
                                     <include name="postrm"/>
                                 </replace>
+                                <loadfile property="deployment.filemove.broker"
+                                          srcFile="${project.basedir}/src/main/resources/filemove/broker.py"/>
+                                <replace file="${project.build.directory}/debian-control/prerm"
+                                         token="@KURA_FILEMOVE_BROKER@" value="${deployment.filemove.broker}"/>
                                 <chmod dir="${project.build.directory}/debian-control" perm="755"
                                        includes="preinst,postinst,prerm,postrm"/>
                             </target>
@@ -209,7 +213,7 @@
             <plugin>
                 <groupId>org.vafer</groupId>
                 <artifactId>jdeb</artifactId>
-                <version>1.12</version>
+                <version>1.14</version>
                 <executions>
                     <execution>
                         <id>generate-deb</id>

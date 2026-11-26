@@ -363,7 +363,8 @@ def begin(action):
         if row is None:
             row = create_generator_intent(action)
         else:
-            require(row['action'] == action or (row['action'] == 'replace' and action == 'remove'),
+            require(row['action'] == action or (row['action'], action) in (
+                ('replace', 'remove'), ('deconfigure', 'replace')),
                     'a different original Deployment Main transition is pending')
         if row['schema'] == 1:
             activate_legacy(row)

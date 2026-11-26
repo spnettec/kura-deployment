@@ -49,6 +49,6 @@ else
 fi
 /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py configured "$activation" || exit 1
 
-/usr/bin/python3 -I -B /usr/libexec/kura-filemove/main_maintenance.py release replace || exit 1
+/usr/bin/python3 -I -B /usr/libexec/kura-filemove/main_maintenance.py release replace deconfigure || exit 1
 echo "Kura Deployment addon installation completed."
 exit 0
