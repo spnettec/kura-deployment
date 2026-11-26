@@ -12,6 +12,7 @@
  *******************************************************************************/
 package org.eclipse.kura.core.deployment.download.impl;
 
+import org.apache.commons.io.input.BoundedInputStream;
 import java.io.IOException;
 import java.net.Authenticator;
 import java.net.HttpURLConnection;
@@ -46,6 +47,7 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
 
     private ExecutorService executor;
     private Future<Void> future;
+    private final long maxDownloadSizeBytes;
 
     public HttpDownloadCountingOutputStream(DownloadOptions downloadOptions) {
         super(downloadOptions);
@@ -53,6 +55,7 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
         setResolution(this.options.getNotifyBlockSize());
         setBlockDelay(this.options.getBlockDelay());
         setConnectTimeout(this.options.getTimeout());
+        this.maxDownloadSizeBytes = downloadOptions.getMaxDownloadSizeBytes();
     }
 
     @Override
@@ -97,12 +100,19 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
                     HttpURLConnection.setFollowRedirects(false);
                     URLConnection urlConnection = getUrlConnection(HttpDownloadCountingOutputStream.this.downloadURL);
 
-                    HttpDownloadCountingOutputStream.this.is = urlConnection.getInputStream();
+                    HttpDownloadCountingOutputStream.this.is = BoundedInputStream.builder()
+                            .setInputStream(urlConnection.getInputStream())
+                            // Read at most one byte beyond the allowed size to distinguish exact EOF.
+                            .setMaxCount(HttpDownloadCountingOutputStream.this.maxDownloadSizeBytes > 0 && HttpDownloadCountingOutputStream.this.maxDownloadSizeBytes < Long.MAX_VALUE
+                                    ? HttpDownloadCountingOutputStream.this.maxDownloadSizeBytes + 1 : HttpDownloadCountingOutputStream.this.maxDownloadSizeBytes)
+                            .setOnMaxCount((max, count) -> throwDownloadSizeExceeded())
+                            .get();
 
                     String s = urlConnection.getHeaderField("Content-Length");
                     s_logger.info("Content-lenght: " + s);
 
-                    setTotalBytes(s != null ? Integer.parseInt(s) : -1);
+                    setTotalBytes(s != null ? Long.parseLong(s) : -1);
+                    checkDownloadSize(getTotalBytes());
                     postProgressEvent(HttpDownloadCountingOutputStream.this.options.getClientId(), 0,
                             HttpDownloadCountingOutputStream.this.totalBytes, DownloadStatus.IN_PROGRESS, null);
 
@@ -202,4 +212,15 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
             throw new KuraConnectException(e, "Unsupported protocol!");
         }
     }
+
+    private void checkDownloadSize(long size) throws IOException {
+        if (this.maxDownloadSizeBytes >= 0 && size > this.maxDownloadSizeBytes) {
+            throwDownloadSizeExceeded();
+        }
+    }
+
+    private void throwDownloadSizeExceeded() throws IOException {
+        throw new IOException("Download size exceeds maximum limit of " + this.maxDownloadSizeBytes + " bytes");
+    }
+
 }

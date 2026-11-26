@@ -14,18 +14,21 @@
  *******************************************************************************/
 package org.eclipse.kura.deployment.agent.impl;
 
+import java.util.concurrent.RejectedExecutionException;
+import org.apache.commons.io.input.BoundedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.net.URLConnection;
+import java.nio.charset.Charset;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,6 +45,7 @@ import javax.xml.parsers.DocumentBuilderFactory;
 
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraRuntimeException;
 import org.eclipse.kura.configuration.ConfigurableComponent;
@@ -97,6 +101,8 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     private static final String READ_TIMEOUT_PROPNAME = "dpa.read.timeout";
 
     private static final long THREAD_TERMINATION_TOUT = 1; // in seconds
+    static final String MAX_DOWNLOAD_SIZE_PROPNAME = "file.transfer.size.max";
+    static final long MAX_DOWNLOAD_SIZE_DEFAULT = 1_048_576 * 25L;
 
     private DeploymentAdmin deploymentAdmin;
     private EventAdmin eventAdmin;
@@ -116,6 +122,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     private int connTimeout;
     private int readTimeout;
+    private Long maxDownloadSizeBytes;
 
     private SslManagerService sslManagerService;
 
@@ -164,6 +171,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             dpaConfFile.getParentFile().mkdirs();
         }
         try {
+            if (!dpaConfFile.exists()) {
+                // An interrupted first publication can legitimately bind an absent registry.
+                DeploymentPackageRegistry.read(this.dpaConfPath, Charset.defaultCharset(), this.packagesPath);
+            }
             if (!dpaConfFile.createNewFile()) {
                 logger.debug("DPA configuration file already available");
             }
@@ -212,6 +223,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
 
     @Override
     public void installDeploymentPackageAsync(String url) throws Exception {
+        enqueueInstall(url, false);
+    }
+
+    void enqueueInstall(String url, boolean preserveRegisteredArchive) throws Exception {
         synchronized (this.instPackageUrls) {
             if (this.instPackageUrls.contains(url)) {
                 throw new Exception("Element already exists");
@@ -219,14 +234,22 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             this.instPackageUrls.add(url);
         }
 
-        this.executor.submit(() -> {
-            try {
-                logger.info("About to install package at URL {}", url);
-                execInstall(url);
-            } catch (final Exception e) {
-                logger.error("Unexpected exception installing {}", url, e);
+        try {
+            this.executor.submit(() -> {
+                try {
+                    logger.info("About to install package at URL {}", url);
+                    execInstall(url, preserveRegisteredArchive);
+                } catch (final Exception e) {
+                    logger.error("Unexpected exception installing {}", url, e);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            // Rejection guarantees that this task was not queued. Release its reservation.
+            synchronized (this.instPackageUrls) {
+                this.instPackageUrls.remove(url);
             }
-        });
+            throw rejected;
+        }
     }
 
     @Override
@@ -238,14 +261,21 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             this.uninstPackageNames.add(name);
         }
 
-        this.executor.submit(() -> {
-            try {
-                logger.info("About to uninstall package {}", name);
-                execUninstall(name);
-            } catch (final Exception e) {
-                logger.error("Unexpected exception uninstalling {}", name, e);
+        try {
+            this.executor.submit(() -> {
+                try {
+                    logger.info("About to uninstall package {}", name);
+                    execUninstall(name);
+                } catch (final Exception e) {
+                    logger.error("Unexpected exception uninstalling {}", name, e);
+                }
+            });
+        } catch (RejectedExecutionException rejected) {
+            synchronized (this.uninstPackageNames) {
+                this.uninstPackageNames.remove(name);
             }
-        });
+            throw rejected;
+        }
     }
 
     @Override
@@ -389,11 +419,11 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         }
     }
 
-    private void execInstall(String url) {
+    private void execInstall(String url, boolean preserveRegisteredArchive) {
         DeploymentPackage dp = null;
         Exception ex = null;
         try {
-            dp = installDeploymentPackageInternal(url);
+            dp = installDeploymentPackageInternal(url, preserveRegisteredArchive);
         } catch (Exception e) {
             ex = e;
             logger.error("Exception installing package at URL {}", url, e);
@@ -409,23 +439,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     }
 
     private void execUninstall(String name) {
-        DeploymentPackage dp = null;
         boolean successful = false;
         Exception ex = null;
         try {
-            dp = this.deploymentAdmin.getDeploymentPackage(name);
-            if (dp != null) {
-                dp.uninstall();
-
-                Properties deployedPackages = readDeployedPackages();
-                String sUrl = deployedPackages.getProperty(name);
-                File dpFile = new File(new URI(sUrl).getPath());
-                if (!Files.deleteIfExists(dpFile.toPath())) {
-                    logger.warn("Cannot delete file at URL: {}", sUrl);
-                }
-                successful = true;
-                removePackageFromConfFile(name);
-            }
+            successful = DeploymentPackageRegistry.dispatch(this.dpaConfPath, () -> uninstallRegistered(name));
         } catch (Exception e) {
             ex = e;
             logger.error("Exception uninstalling package {}", name, e);
@@ -437,6 +454,22 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             }
             postUninstalledEvent(name, successful, ex);
         }
+    }
+
+    private boolean uninstallRegistered(String name) throws DeploymentException, IOException {
+        DeploymentPackage dp = this.deploymentAdmin.getDeploymentPackage(name);
+        if (dp == null) {
+            return false;
+        }
+        String url = readDeployedPackages().getProperty(name);
+        Path archive = Path.of(URI.create(url));
+        DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        dp.uninstall();
+        DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, Charset.defaultCharset(), name, url);
+        if (!Files.deleteIfExists(archive)) {
+            logger.warn("Cannot delete file at URL: {}", url);
+        }
+        return true;
     }
 
     private void postInstalledEvent(DeploymentPackage dp, String url, boolean successful, Exception e) {
@@ -486,7 +519,7 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
                 }
 
                 logger.info("Deploying package name {} at URI {}", packageName, packageUri);
-                installDeploymentPackageAsync(packageUri);
+                enqueueInstall(packageUri, true);
             } catch (Exception e) {
                 logger.error("Error installing package {}", packageName, e);
             }
@@ -499,61 +532,56 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
     }
 
     protected Properties readDeployedPackages() {
-        Properties deployedPackages = new Properties();
-        try (FileReader fr = new FileReader(this.dpaConfPath)) {
-            deployedPackages.load(fr);
+        try {
+            return DeploymentPackageRegistry.read(this.dpaConfPath, Charset.defaultCharset(), this.packagesPath);
         } catch (IOException e) {
-            logger.error("Exception loading deployment packages configuration file", e);
+            throw new UncheckedIOException(e);
         }
-        return deployedPackages;
     }
 
-    private DeploymentPackage installDeploymentPackageInternal(String urlSpec)
+    private DeploymentPackage installDeploymentPackageInternal(String urlSpec, boolean preserveRegisteredArchive)
             throws DeploymentException, IOException, GeneralSecurityException, URISyntaxException {
+        if (!preserveRegisteredArchive) {
+            DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        }
         URL url = new URI(urlSpec).toURL();
-        File dpFile = null;
-        if (!"file".equals(url.getProtocol())) {
+        final File dpFile;
+        final boolean download = !"file".equals(url.getProtocol());
+        if (download) {
             dpFile = getFileFromRemote(url);
         } else {
             dpFile = getFileFromFilesystem(url);
         }
 
-        File dpPersistentFile = null;
-        DeploymentPackage dp = null;
-        try (InputStream dpInputStream = new FileInputStream(dpFile);) {
-            dp = this.deploymentAdmin.installDeploymentPackage(dpInputStream);
-
-            String dpFsName = dp.getName() + "_" + dp.getVersion() + ".dp";
-            String dpPersistentFilePath = this.packagesPath + File.separator + dpFsName;
-            dpPersistentFile = new File(dpPersistentFilePath);
-
-            // Now we need to copy the deployment package file to the Kura
-            // packages directory unless it's already there.
-            if (!dpFile.getCanonicalPath().equals(dpPersistentFile.getCanonicalPath())) {
-                logger.debug("dpFile.getCanonicalPath(): {}", dpFile.getCanonicalPath());
-                logger.debug("dpPersistentFile.getCanonicalPath(): {}", dpPersistentFile.getCanonicalPath());
-                Files.deleteIfExists(dpPersistentFile.toPath());
-                FileUtils.moveFile(dpFile, dpPersistentFile);
-            }
-
-            addPackageToConfFile(dp.getName(), "file:" + dpPersistentFilePath);
+        try {
+            return DeploymentPackageRegistry.dispatch(this.dpaConfPath,
+                    () -> installAndRegister(urlSpec, dpFile, preserveRegisteredArchive));
         } finally {
-            // The file from which we have installed the deployment package will be deleted
-            // unless it's a persistent deployment package file.
-            if (dpPersistentFile != null && dpPersistentFile.exists() && dpFile.exists()
-                    && !dpFile.getCanonicalPath().equals(dpPersistentFile.getCanonicalPath())) {
-                Files.delete(dpFile.toPath());
-                logger.debug("Deleted file: {}", dpFile.getName());
+            // Remote downloads have their own temporary file, even if dispatch admission fails.
+            if (download) {
+                Files.deleteIfExists(dpFile.toPath());
             }
         }
+    }
 
-        return dp;
+    private DeploymentPackage installAndRegister(String url, File source, boolean preserveRegisteredArchive)
+            throws IOException, DeploymentException {
+        if (preserveRegisteredArchive) {
+            DeploymentPackageRegistry.admitRegisteredStartup(this.dpaConfPath, Charset.defaultCharset(),
+                    this.packagesPath, url);
+        } else {
+            DeploymentPackageRegistry.requireNoPendingPublication(this.dpaConfPath);
+        }
+        try (InputStream input = new FileInputStream(source)) {
+            DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
+            Path archive = Path.of(this.packagesPath, dp.getName() + "_" + dp.getVersion() + ".dp");
+            DeploymentPackageRegistry.registerArchive(this.dpaConfPath, Charset.defaultCharset(), dp.getName(),
+                    source.toPath(), archive, preserveRegisteredArchive);
+            return dp;
+        }
     }
 
     private File getFileFromRemote(URL url) throws GeneralSecurityException, IOException, URISyntaxException {
-
-        File dpFile = File.createTempFile("dpa", null);
-        dpFile.deleteOnExit();
 
         HttpURLConnection.setFollowRedirects(false);
 
@@ -577,46 +605,59 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             }
         }
 
-        try (InputStream is = urlConnection.getInputStream();) {
-            FileUtils.copyInputStreamToFile(is, dpFile);
-            return dpFile;
+        final long maxBytes = getFileDownloadSizeMaxBytes();
+        if (maxBytes >= 0 && urlConnection.getContentLengthLong() > maxBytes) {
+            ((HttpURLConnection) urlConnection).disconnect();
+            throw downloadSizeExceeded(maxBytes);
         }
+        File dpFile = createDownloadFile();
+        boolean downloaded = false;
+        try {
+            try (InputStream is = BoundedInputStream.builder()
+                    .setInputStream(urlConnection.getInputStream())
+                    .setMaxCount(maxBytes > 0 && maxBytes < Long.MAX_VALUE ? maxBytes + 1 : maxBytes)
+                    .setOnMaxCount((max, count) -> { throw downloadSizeExceeded(maxBytes); })
+                    .get()) {
+                FileUtils.copyInputStreamToFile(is, dpFile);
+            }
+            downloaded = true;
+            return dpFile;
+        } finally {
+            if (!downloaded) {
+                FileUtils.deleteQuietly(dpFile);
+            }
+        }
+    }
 
+    protected File createDownloadFile() throws IOException {
+        File file = File.createTempFile("dpa", null);
+        file.deleteOnExit();
+        return file;
+    }
+
+    private static IOException downloadSizeExceeded(long maxBytes) {
+        return new IOException("Download size exceeds maximum limit of " + maxBytes + " bytes");
     }
 
     private File getFileFromFilesystem(URL url) {
         return new File(url.getPath());
     }
 
-    private void addPackageToConfFile(String packageName, String packageUrl) {
-        Properties deployedPackages = readDeployedPackages();
-        Properties oldDeployedPackages = new Properties();
-        oldDeployedPackages.putAll(deployedPackages);
-        deployedPackages.setProperty(packageName, packageUrl);
-
-        if (!oldDeployedPackages.equals(deployedPackages)) {
-            writeDPAPropertiesFile(deployedPackages);
+    private long getFileDownloadSizeMaxBytes() {
+        if (this.maxDownloadSizeBytes != null) {
+            return maxDownloadSizeBytes.longValue();
         }
-    }
+        this.maxDownloadSizeBytes = MAX_DOWNLOAD_SIZE_DEFAULT;
 
-    private void removePackageFromConfFile(String packageName) {
-        Properties deployedPackages = readDeployedPackages();
-        Properties oldDeployedPackages = new Properties();
-        oldDeployedPackages.putAll(deployedPackages);
-        deployedPackages.remove(packageName);
-
-        if (!oldDeployedPackages.equals(deployedPackages)) {
-            writeDPAPropertiesFile(deployedPackages);
+        try {
+            this.maxDownloadSizeBytes = Long.parseLong(this.systemService
+                    .getProperties()
+                    .getProperty(MAX_DOWNLOAD_SIZE_PROPNAME, this.maxDownloadSizeBytes.toString()));
+        } catch (final NumberFormatException e) {
+            logger.warn(
+                    "Error parsing {}, using default of {}", MAX_DOWNLOAD_SIZE_PROPNAME, MAX_DOWNLOAD_SIZE_DEFAULT, e);
         }
-    }
 
-    private void writeDPAPropertiesFile(Properties deployedPackages) {
-        try (FileOutputStream fos = new FileOutputStream(this.dpaConfPath)) {
-            deployedPackages.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
-        } catch (IOException e) {
-            logger.error("Error writing package configuration file", e);
-        }
+        return this.maxDownloadSizeBytes;
     }
 }

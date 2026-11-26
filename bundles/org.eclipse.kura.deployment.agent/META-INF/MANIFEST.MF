@@ -6,13 +6,16 @@ Bundle-Version: 2.0.0.qualifier
 Bundle-Vendor: Eclipse Kura
 Require-Capability: osgi.ee;filter:="(&(osgi.ee=JavaSE)(version=17))"
 Service-Component: OSGI-INF/*.xml
-Import-Package: javax.net.ssl,
+Import-Package:  org.apache.commons.io.build;version="[2.19,3)",
+ org.apache.commons.io.function;version="[2.19,3)",
+ org.apache.commons.io.input;version="[2.19,3)",
+ javax.net.ssl,
  org.apache.commons.io;version="1.4.9999",
  org.apache.commons.lang3;version="[3.0,4.0)",
  org.eclipse.kura;version="[1.6,2.0)",
  org.eclipse.kura.configuration;version="[1.0,2.0)",
  org.eclipse.kura.deployment.agent;version="[1.1,2.0)",
- org.eclipse.kura.ssl;version="[2.0,3.0)",
+ org.eclipse.kura.ssl;version="[3.0,4.0)",
  org.eclipse.kura.system;version="[2.0,3.0)",
  org.osgi.framework;version="1.5.0",
  org.osgi.service.component;version="1.2.0",

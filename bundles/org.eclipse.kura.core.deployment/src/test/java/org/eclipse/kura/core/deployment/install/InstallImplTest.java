@@ -13,16 +13,19 @@
  ******************************************************************************/
 package org.eclipse.kura.core.deployment.install;
 
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
@@ -30,23 +33,20 @@ import java.io.FileNotFoundException;
 import java.io.FileReader;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Properties;
 
 import org.eclipse.kura.KuraException;
+import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.cloudconnection.publisher.CloudNotificationPublisher;
 import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
-import org.eclipse.kura.core.deployment.DeploymentPackageOptions;
 import org.eclipse.kura.core.deployment.InstallStatus;
-import org.eclipse.kura.core.deployment.download.DeploymentPackageDownloadOptions;
-import org.eclipse.kura.core.linux.executor.LinuxExitStatus;
 import org.eclipse.kura.core.testutil.TestUtil;
-import org.eclipse.kura.executor.Command;
-import org.eclipse.kura.executor.CommandExecutorService;
-import org.eclipse.kura.executor.CommandStatus;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import java.nio.file.Path;
 import org.mockito.Mockito;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -60,12 +60,18 @@ public class InstallImplTest {
     @TempDir
     Path tempDir;
 
+    private Object install(InstallImpl installer, File input) throws Throwable {
+        var options = new DeploymentPackageInstallOptions("test-request", "1.0.0");
+        options.setJobId(1L);
+        return TestUtil.invokePrivate(installer, "installDeploymentPackageInternal", input, installer.installReceipt(options));
+    }
+
     @Test
     public void testGetDeployedPackagesError() {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
         ii.setDpaConfPath(this.tempDir.resolve("dpagdpe.properties").toString());
 
         Properties packages = ii.getDeployedPackages();
@@ -84,7 +90,7 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
         ii.setDpaConfPath(dpaConfPath);
 
         Properties packages = ii.getDeployedPackages();
@@ -98,7 +104,7 @@ public class InstallImplTest {
     public void testInstallDpSuccessMessage() throws KuraException, DeploymentException, IOException {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
         ii.setPackagesPath(kuraDataDir);
 
         DeploymentAdmin mockDeploymentAdmin = mock(DeploymentAdmin.class);
@@ -115,6 +121,8 @@ public class InstallImplTest {
         DeploymentPackageInstallOptions options = new DeploymentPackageInstallOptions("dpname", "7.3.57");
         options.setClientId(clientId);
         options.setJobId(jobid);
+        options.setReboot(true);
+        options.setRebootDelay(250);
 
         String dpFineName = this.tempDir.resolve("dp.dp").toString();
         File dpFile = new File(dpFineName);
@@ -143,14 +151,16 @@ public class InstallImplTest {
 
         verify(callbackMock, times(1)).publishMessage(eq(options), Mockito.any(),
                 eq(InstallImpl.RESOURCE_INSTALL));
+        verify(callbackMock).rebootAfterDeployment(250);
     }
 
     @Test
-    public void testInstallDPFailMessage() throws Throwable {
+    public void testDispatchedFelixFailureRemainsUnknown() throws Throwable {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
+        ii.setDpaConfPath(this.tempDir.resolve("dpa.properties").toString());
         DeploymentAdmin deploymentAdminMock = mock(DeploymentAdmin.class);
         ii.setDeploymentAdmin(deploymentAdminMock);
 
@@ -184,9 +194,8 @@ public class InstallImplTest {
 
                 assertEquals(clientId, kp.getClientId(), "");
                 assertEquals(0, kp.getInstallProgress(), "");
-                assertEquals(InstallStatus.FAILED.getStatusString(), kp.getInstallStatus(), "");
+                assertEquals(InstallStatus.UNKNOWN.getStatusString(), kp.getInstallStatus(), "");
                 assertEquals(jobid, kp.getJobId().longValue(), "");
-                assertEquals("test", kp.getErrorMessage(), "");
 
                 return null;
             }
@@ -203,10 +212,97 @@ public class InstallImplTest {
     }
 
     @Test
+    void failedReplacementPreservesRegisteredArchive() throws Throwable {
+        Path packages = this.tempDir;
+        Path source = Files.writeString(packages.resolve("incoming.dp"), "candidate");
+        Path archive = Files.writeString(packages.resolve("example_1.0.0.dp"), "original");
+        Path registry = Files.writeString(packages.resolve("dpa.properties"), "example=file:" + archive + "\n");
+        InstallImpl target = new InstallImpl(mock(CloudDeploymentHandlerV2.class), this.tempDir.toString());
+        target.setPackagesPath(packages.toString());
+        target.setDpaConfPath(registry.toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenAnswer(invocation -> {
+            Files.delete(source);
+            return dp;
+        });
+
+        assertThrows(IOException.class,
+                () -> install(target, source.toFile()));
+        assertEquals("original", Files.readString(archive));
+        assertEquals("example=file:" + archive + "\n", Files.readString(registry));
+    }
+
+    @Test
+    void unavailableRegistryPreservesBothArchivesAfterFelixReturns() throws Throwable {
+        Path source = Files.writeString(this.tempDir.resolve("incoming.dp"), "candidate");
+        Path archive = Files.writeString(this.tempDir.resolve("example_1.0.0.dp"), "existing archive");
+        String rows = "example=file:/older.dp\nother=file:/unchanged.dp\n";
+        Path registry = Files.writeString(this.tempDir.resolve("dpa.properties"), rows);
+        Path original = Files.createLink(this.tempDir.resolve("retained.properties"), registry);
+        InstallImpl target = new InstallImpl(mock(CloudDeploymentHandlerV2.class), this.tempDir.toString());
+        target.setPackagesPath(this.tempDir.toString());
+        target.setDpaConfPath(registry.toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenReturn(dp);
+
+        assertThrows(IOException.class,
+                () -> install(target, source.toFile()));
+        verify(admin).installDeploymentPackage(any());
+        assertEquals("candidate", Files.readString(source));
+        assertEquals("existing archive", Files.readString(archive));
+        assertEquals(rows, Files.readString(registry));
+        assertTrue(Files.isSameFile(original, registry));
+    }
+
+    @Test
+    void firstPublicationCreatesTheSharedPackageAndRegistryDirectory() throws Exception {
+        Path directory = this.tempDir.resolve("packages");
+        Path registry = directory.resolve("dpa.properties");
+        Path source = Files.writeString(this.tempDir.resolve("source.dp"), "initial archive");
+        Path destination = directory.resolve("example_1.0.0.dp");
+        DeploymentPackageRegistry.registerArchive(registry.toString(), StandardCharsets.ISO_8859_1, "example", source, destination, false);
+
+        assertEquals("initial archive", Files.readString(destination));
+        assertFalse(Files.exists(source));
+        Properties rows = new Properties();
+        try (var in = Files.newInputStream(registry)) {
+            rows.load(in);
+        }
+        assertEquals("file:" + destination, rows.getProperty("example"));
+    }
+
+    @Test
+    void existingArchiveThroughDirectoryAliasSurvivesInstallation() throws Throwable {
+        Path packages = Files.createDirectory(this.tempDir.resolve("packages"));
+        Path alias = Files.createSymbolicLink(this.tempDir.resolve("installed"), packages);
+        Path archive = Files.writeString(packages.resolve("example_1.0.0.dp"), "registered archive");
+        InstallImpl target = new InstallImpl(mock(CloudDeploymentHandlerV2.class), this.tempDir.toString());
+        target.setPackagesPath(alias.toString());
+        target.setDpaConfPath(this.tempDir.resolve("dpa.properties").toString());
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        target.setDeploymentAdmin(admin);
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("example");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        when(admin.installDeploymentPackage(any())).thenReturn(dp);
+
+        assertSame(dp, install(target, archive.toFile()));
+        assertEquals("registered archive", Files.readString(archive));
+    }
+
+    @Test
     public void testInstallDeploymentPackageInternal() throws Throwable {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
         DeploymentAdmin deploymentAdminMock = mock(DeploymentAdmin.class);
         ii.setDeploymentAdmin(deploymentAdminMock);
@@ -229,7 +325,7 @@ public class InstallImplTest {
         when(dpMock.getVersion()).thenReturn(new Version("1.0.0"));
         when(deploymentAdminMock.installDeploymentPackage(any())).thenReturn(dpMock);
 
-        Object dp = TestUtil.invokePrivate(ii, "installDeploymentPackageInternal", dpFile);
+        Object dp = install(ii, dpFile);
 
         veriDir.delete();
         persDir.delete();
@@ -244,13 +340,7 @@ public class InstallImplTest {
     public void testInstallDeploymentPackageInternalAddToConfig() throws Throwable {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null) {
-
-            @Override
-            public Properties getDeployedPackages() {
-                return new Properties();
-            }
-        };
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
         DeploymentAdmin deploymentAdminMock = mock(DeploymentAdmin.class);
         ii.setDeploymentAdmin(deploymentAdminMock);
@@ -270,10 +360,10 @@ public class InstallImplTest {
         when(dpMock.getName()).thenReturn("dpname");
         when(dpMock.getVersion()).thenReturn(new Version("1.0.0"));
 
-        ii.setDpaConfPath(null); // make sure this is null, so that we don't test too much
+        ii.setDpaConfPath(this.tempDir.resolve("dpa.properties").toString());
         ii.setPackagesPath(pkgDir.getCanonicalPath());
 
-        Object dp = TestUtil.invokePrivate(ii, "installDeploymentPackageInternal", dpFile);
+        Object dp = install(ii, dpFile);
 
         verify(deploymentAdminMock, times(1)).installDeploymentPackage(any());
 
@@ -295,7 +385,7 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
         String dpName = "dpname";
         String dpVersion = "7.3.57";
@@ -318,7 +408,7 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null);
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
 
         String dpName = "dpname";
         String dpVersion = "7.3.57";
@@ -335,156 +425,34 @@ public class InstallImplTest {
     }
 
     @Test
-    public void testSendInstallConfirmations() throws IOException, KuraException {
-        CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
-        CommandStatus status = new CommandStatus(new Command(new String[] {}), new LinuxExitStatus(0));
-        CommandExecutorService serviceMock = mock(CommandExecutorService.class);
-        when(serviceMock.execute(any())).thenReturn(status);
-        String kuraDataDir = this.tempDir.toString();
+    public void testUnapprovedVerifierLeavesExistingDocuments() throws IOException {
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        InstallImpl installer = new InstallImpl(callback, this.tempDir.toString());
+        Path verifier = Path.of(installer.getVerificationDirectory(), "old.sh_verifier.sh");
+        Path metadata = verifier.getParent().getParent().resolve("old.sh_persistance");
+        Files.writeString(verifier, "#!/bin/sh\nexit 42\n");
+        Files.writeString(metadata, "publisherpid=publisher\npersistance.file.name=old.sh\n");
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, serviceMock);
+        installer.sendInstallConfirmations("publisher", mock(CloudNotificationPublisher.class));
 
-        File persDir = new File(kuraDataDir, "persistance");
-        persDir.mkdirs();
-        File veriDir = new File(persDir, "verification");
-        veriDir.mkdirs();
-
-        String fname = "test_script.sh";
-        String cmds = "#!/bin/sh\nsleep 1\n";
-        if (System.getProperty("os.name").contains("Windows")) {
-            fname = "test_script.bat";
-            cmds = "sleep 1";
-        }
-        File f = new File(veriDir, fname);
-        FileWriter fw = new FileWriter(f);
-        fw.write(cmds);
-        fw.close();
-
-        File f1 = new File(veriDir, "test_file");
-        f1.createNewFile();
-
-        File fperf = new File(persDir, "test_script.sh_persistance");
-        StringBuilder sb = new StringBuilder();
-        sb.append(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI).append("=DOWNLOAD_URI\n");
-        sb.append(DeploymentPackageOptions.METRIC_DP_NAME).append("=NAME\n");
-        sb.append(DeploymentPackageOptions.METRIC_DP_VERSION).append("=VERSION\n");
-        sb.append(DeploymentPackageOptions.METRIC_DP_CLIENT_ID).append("=CLIENT_ID\n");
-        sb.append(DeploymentPackageOptions.METRIC_JOB_ID).append("=1234\n");
-        sb.append(InstallImpl.PERSISTANCE_FILE_NAME).append("=test_script.sh\n");
-        sb.append(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID).append("=REQUESTER_CLIENT_ID\n");
-        sb.append(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY)
-                .append("=org.eclipse.kura.cloud.publisher.CloudNotificationPublisher\n");
-        fw = new FileWriter(fperf);
-        fw.write(sb.toString());
-        fw.close();
-
-        doAnswer(new Answer<Object>() {
-
-            @Override
-            public Object answer(InvocationOnMock invocation) throws Throwable {
-                Object[] arguments = invocation.getArguments();
-                KuraInstallPayload kp = (KuraInstallPayload) arguments[1];
-
-                assertEquals("CLIENT_ID", kp.getClientId(), "");
-                assertEquals(100, kp.getInstallProgress(), "");
-                assertEquals(InstallStatus.COMPLETED.getStatusString(), kp.getInstallStatus(), "");
-                assertEquals(1234, kp.getJobId().longValue(), "");
-                assertEquals("test_script.sh", kp.getMetric(KuraInstallPayload.METRIC_DP_NAME), "");
-
-                return null;
-            }
-        }).when(callbackMock).publishMessage(Mockito.any(), Mockito.any(),
-                eq(InstallImpl.RESOURCE_INSTALL));
-
-        CloudNotificationPublisher notificationPublisher = mock(CloudNotificationPublisher.class);
-        when(notificationPublisher.publish(any())).thenReturn("12345");
-
-        ii.sendInstallConfirmations("org.eclipse.kura.cloud.publisher.CloudNotificationPublisher",
-                notificationPublisher);
-
-        assertFalse(f.exists(), "File should have been deleted.");
-        assertTrue(f1.exists(), "File should not have been deleted.");
-        assertFalse(fperf.exists(), "File should have been deleted.");
-
-        verify(callbackMock, times(1)).publishMessage(Mockito.any(), Mockito.any(), Mockito.any());
-
-        f1.delete();
-        veriDir.delete();
-        persDir.delete();
+        assertTrue(Files.isRegularFile(verifier));
+        assertTrue(Files.isRegularFile(metadata));
+        verifyNoInteractions(callback);
     }
 
     @Test
-    public void testSendInstallConfirmationsError() throws IOException, KuraException {
-        CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
-        CommandStatus status = new CommandStatus(new Command(new String[] {}), new LinuxExitStatus(1));
-        CommandExecutorService serviceMock = mock(CommandExecutorService.class);
-        when(serviceMock.execute(any())).thenReturn(status);
-        String kuraDataDir = this.tempDir.toString();
+    public void testUnapprovedLegacyUpdateDoesNotWriteDispatchState() throws IOException {
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        InstallImpl installer = new InstallImpl(callback, this.tempDir.toString());
+        Path script = Files.writeString(this.tempDir.resolve("old.sh"), "#!/bin/sh\nexit 42\n");
+        var options = new DeploymentPackageInstallOptions("old", "1.0");
+        options.setJobId(1234L);
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, serviceMock);
+        assertThrows(KuraException.class, () -> installer.installSh(options, script.toFile()));
 
-        File persDir = new File(kuraDataDir, "persistance");
-        persDir.mkdirs();
-        File veriDir = new File(persDir, "verification");
-        veriDir.mkdirs();
-
-        String fname = "test_scriptError.sh";
-        String cmds = "#!/bin/sh\nsleep 1\nexit 1\n";
-        if (System.getProperty("os.name").contains("Windows")) {
-            fname = "test_scriptError.bat";
-            cmds = "sleep 1\r\nexit 1";
-        }
-        File f = new File(veriDir, fname);
-        FileWriter fw = new FileWriter(f);
-        fw.write(cmds);
-        fw.close();
-
-        File fperf = new File(persDir, "test_scriptError.sh_persistance");
-        StringBuilder sb = new StringBuilder();
-        sb.append(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI).append("=DOWNLOAD_URI\n");
-        sb.append(DeploymentPackageOptions.METRIC_DP_NAME).append("=NAME\n");
-        sb.append(DeploymentPackageOptions.METRIC_DP_VERSION).append("=VERSION\n");
-        sb.append(DeploymentPackageOptions.METRIC_DP_CLIENT_ID).append("=CLIENT_ID\n");
-        sb.append(DeploymentPackageOptions.METRIC_JOB_ID).append("=1234\n");
-        sb.append(InstallImpl.PERSISTANCE_FILE_NAME).append("=test_scriptError.sh\n");
-        sb.append(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID).append("=REQUESTER_CLIENT_ID\n");
-        sb.append(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY)
-                .append("=org.eclipse.kura.cloud.publisher.CloudNotificationPublisher\n");
-        fw = new FileWriter(fperf);
-        fw.write(sb.toString());
-        fw.close();
-
-        doAnswer(new Answer<Object>() {
-
-            @Override
-            public Object answer(InvocationOnMock invocation) throws Throwable {
-                Object[] arguments = invocation.getArguments();
-                KuraInstallPayload kp = (KuraInstallPayload) arguments[1];
-
-                assertEquals("CLIENT_ID", kp.getClientId(), "");
-                assertEquals(0, kp.getInstallProgress(), "");
-                assertEquals(InstallStatus.FAILED.getStatusString(), kp.getInstallStatus(), "");
-                assertEquals(1234, kp.getJobId().longValue(), "");
-                assertEquals("test_scriptError.sh", kp.getMetric(KuraInstallPayload.METRIC_DP_NAME), "");
-
-                return null;
-            }
-        }).when(callbackMock).publishMessage(Mockito.any(), Mockito.any(),
-                eq(InstallImpl.RESOURCE_INSTALL));
-
-        CloudNotificationPublisher notificationPublisher = mock(CloudNotificationPublisher.class);
-        when(notificationPublisher.publish(any())).thenReturn("12345");
-
-        ii.sendInstallConfirmations("org.eclipse.kura.cloud.publisher.CloudNotificationPublisher",
-                notificationPublisher);
-
-        assertFalse(f.exists(), "File should have been deleted.");
-        assertFalse(fperf.exists(), "File should have been deleted.");
-
-        verify(callbackMock, times(1)).publishMessage(Mockito.any(), Mockito.any(), Mockito.any());
-
-        veriDir.delete();
-        persDir.delete();
+        assertTrue(Files.isRegularFile(script));
+        assertFalse(Files.exists(this.tempDir.resolve("persistance/old.sh_persistance")));
+        verifyNoInteractions(callback);
     }
 
     @Test
@@ -492,17 +460,8 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null) {
-
-            @Override
-            public Properties getDeployedPackages() {
-                return new Properties();
-            }
-        };
-
-        ii.removePackageFromConfFile("test");
-
-        // nothing else to test
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
+        assertThrows(java.io.UncheckedIOException.class, () -> ii.removePackageFromConfFile("test"));
     }
 
     @Test
@@ -510,19 +469,9 @@ public class InstallImplTest {
         CloudDeploymentHandlerV2 callbackMock = mock(CloudDeploymentHandlerV2.class);
         String kuraDataDir = this.tempDir.toString();
 
-        final Properties properties = new Properties();
-        properties.put("test", "testval");
-        properties.put("test2", "testval2");
-
-        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir, null) {
-
-            @Override
-            public Properties getDeployedPackages() {
-                return properties;
-            }
-        };
-
+        InstallImpl ii = new InstallImpl(callbackMock, kuraDataDir);
         String dpaConfPath = this.tempDir.resolve("dpaconfig_test").toString();
+        Files.writeString(Path.of(dpaConfPath), "test=testval\ntest2=testval2\n");
         ii.setDpaConfPath(dpaConfPath);
 
         ii.removePackageFromConfFile("test");
@@ -536,6 +485,38 @@ public class InstallImplTest {
         }
         assertEquals(1, p.size());
         assertEquals("testval2", p.getProperty("test2"));
+    }
+
+    @Test
+    void failedRegistryUpdateReportsUnknownAndSuppressesReboot() throws Exception {
+        CloudDeploymentHandlerV2 callback = mock(CloudDeploymentHandlerV2.class);
+        InstallImpl installer = new InstallImpl(callback, this.tempDir.toString());
+        Path registry = Files.writeString(this.tempDir.resolve("dpa.properties"), "existing=file:/existing.dp\n");
+        Files.createLink(this.tempDir.resolve("linked.properties"), registry);
+        installer.setDpaConfPath(registry.toString());
+        installer.setPackagesPath(this.tempDir.toString());
+        DeploymentPackage dp = mock(DeploymentPackage.class);
+        when(dp.getName()).thenReturn("new");
+        when(dp.getVersion()).thenReturn(new Version("1.0.0"));
+        DeploymentAdmin admin = mock(DeploymentAdmin.class);
+        when(admin.installDeploymentPackage(any())).thenReturn(dp);
+        installer.setDeploymentAdmin(admin);
+        DeploymentPackageInstallOptions options = new DeploymentPackageInstallOptions("new", "1.0.0");
+        options.setJobId(48L);
+        options.setClientId("registry-fixture");
+        options.setReboot(true);
+        doAnswer(call -> {
+            KuraInstallPayload result = call.getArgument(1);
+            assertEquals(InstallStatus.UNKNOWN.getStatusString(), result.getInstallStatus());
+            return null;
+        }).when(callback).publishMessage(eq(options), any(), eq(InstallImpl.RESOURCE_INSTALL));
+
+        installer.installDp(options, Files.writeString(this.tempDir.resolve("new.dp"), "archive").toFile());
+        verify(callback).publishMessage(eq(options), any(), eq(InstallImpl.RESOURCE_INSTALL));
+        Mockito.verifyNoMoreInteractions(callback);
+        assertEquals("existing=file:/existing.dp\n", Files.readString(registry));
+        assertEquals("archive", Files.readString(this.tempDir.resolve("new_1.0.0.dp")));
+        assertEquals("archive", Files.readString(this.tempDir.resolve("new.dp")));
     }
 
 }

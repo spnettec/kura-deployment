@@ -56,6 +56,9 @@ public class FileMoveDeploymentHook implements DeploymentHook {
                 throw new KuraException(KuraErrorCode.INVALID_PARAMETER, "Destination path must be absolute");
             }
 
+            if (ProtectedFileMove.handle(context, sourceFile.toPath(), destinationFile.toPath(), options)) {
+                return;
+            }
             if (destinationFile.isDirectory()) {
                 final String sourceFileName = sourceFile.getName();
                 // DEPLOY-V2 downloaded files always end with the -<version>.dp or -<version>.sh suffixes, remove the

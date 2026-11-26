@@ -21,14 +21,19 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -55,7 +61,6 @@ import org.eclipse.kura.core.deployment.install.DeploymentPackageInstallOptions;
 import org.eclipse.kura.core.deployment.install.InstallImpl;
 import org.eclipse.kura.core.deployment.install.KuraInstallPayload;
 import org.eclipse.kura.core.deployment.uninstall.UninstallImpl;
-import org.eclipse.kura.core.deployment.util.FileUtilities;
 import org.eclipse.kura.core.inventory.resources.SystemBundle;
 import org.eclipse.kura.core.inventory.resources.SystemBundles;
 import org.eclipse.kura.core.inventory.resources.SystemDeploymentPackage;
@@ -67,11 +72,14 @@ import org.eclipse.kura.deployment.hook.RequestContext;
 import org.eclipse.kura.message.KuraRequestPayload;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.eclipse.kura.ssl.SslManagerService;
+import org.eclipse.kura.system.SystemAdminService;
 import org.eclipse.kura.system.SystemService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.osgi.framework.Bundle;
 import org.osgi.framework.BundleContext;
 import org.osgi.framework.BundleException;
@@ -86,6 +94,57 @@ import org.osgi.service.deploymentadmin.DeploymentAdmin;
 import org.osgi.service.deploymentadmin.DeploymentPackage;
 
 public class CloudDeploymentHandlerV2Test {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "download", "install", "uninstall" })
+    void rejectsNegativeRequestedRebootDelayBeforeStartingMaintenance(String action) throws Exception {
+        CloudDeploymentHandlerV2 handler = activationFixture();
+        TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
+        DataTransportService transport = mock(DataTransportService.class);
+        handler.setDataTransportService(transport);
+        var payload = new KuraRequestPayload();
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_NAME, "heater");
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_VERSION, "1.0.0");
+        payload.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, 1234L);
+        payload.addMetric(DeploymentPackageInstallOptions.METRIC_DP_INSTALL_SYSTEM_UPDATE, false);
+        payload.addMetric(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI, "https://example.invalid/heater.dp");
+        payload.addMetric(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_PROTOCOL, "HTTPS");
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_REBOOT, true);
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_REBOOT_DELAY, -1);
+        var message = new KuraMessage(payload, Map.of(ARGS_KEY.value(), List.of(action)));
+        var context = new RequestHandlerContext(null, Map.of());
+
+        KuraException refused = assertThrows(KuraException.class, () -> handler.doExec(context, message));
+
+        assertEquals(KuraErrorCode.BAD_REQUEST, refused.getCode());
+        verifyNoInteractions(transport);
+    }
+
+    @Test
+    void delayedRebootUsesSystemAdministrationWithoutUsingTheExecutor() {
+        var handler = new CloudDeploymentHandlerV2();
+        SystemAdminService reboot = mock(SystemAdminService.class);
+        handler.setSystemAdminService(reboot);
+
+        handler.rebootAfterDeployment(0);
+
+        verify(reboot).reboot();
+    }
+
+    @Test
+    void interruptedDelayDoesNotSubmitAnyReboot() {
+        var handler = new CloudDeploymentHandlerV2();
+        SystemAdminService reboot = mock(SystemAdminService.class);
+        handler.setSystemAdminService(reboot);
+        Thread.currentThread().interrupt();
+        try {
+            handler.rebootAfterDeployment(0);
+            assertTrue(Thread.currentThread().isInterrupted());
+            verifyNoInteractions(reboot);
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @TempDir
     Path directory;
@@ -103,7 +162,7 @@ public class CloudDeploymentHandlerV2Test {
         this.originalDpaConfiguration = System.getProperty("dpa.configuration");
         System.setProperty("dpa.configuration", this.directory.resolve("dpa.properties").toString());
         CloudDeploymentHandlerV2 holder = new CloudDeploymentHandlerV2();
-        for (String field : List.of("executor", "pendingPackageUrl", "downloadImplementation", "uninstallImplementation")) {
+        for (String field : List.of("executor", "pendingPackageUrl", "downloadImplementation")) {
             this.originalStaticState.put(field, TestUtil.getFieldValue(holder, field));
             TestUtil.setFieldValue(holder, field, null);
         }
@@ -341,7 +400,7 @@ public class CloudDeploymentHandlerV2Test {
         KuraRequestPayload request = new KuraRequestPayload();
         KuraMessage message = new KuraMessage(request, reqResources);
 
-        InstallImpl ilMock = new InstallImpl(null, null, null);
+        InstallImpl ilMock = new InstallImpl(null, null);
         TestUtil.setFieldValue(deployment, "installImplementation", ilMock);
 
         KuraMessage resMessage = deployment.doGet(null, message);
@@ -369,10 +428,9 @@ public class CloudDeploymentHandlerV2Test {
         String dpName = "heater";
         String dpVersion = "1.0.0";
         DeploymentPackageInstallOptions options = new DeploymentPackageInstallOptions(dpName, dpVersion);
-        InstallImpl ilMock = new InstallImpl(null, null, null);
+        InstallImpl ilMock = new InstallImpl(null, null);
         TestUtil.setFieldValue(deployment, "installImplementation", ilMock);
-        TestUtil.setFieldValue(deployment, "isInstalling", true);
-        TestUtil.setFieldValue(ilMock, "options", options);
+        TestUtil.setFieldValue(deployment, "activeMaintenance", options);
 
         KuraMessage resMessage = deployment.doGet(null, message);
 
@@ -1093,24 +1151,14 @@ public class CloudDeploymentHandlerV2Test {
         when(dlMock.isAlreadyDownloaded()).thenReturn(true);
         TestUtil.setFieldValue(handler, "downloadImplementation", dlMock);
 
-        TestUtil.setFieldValue(handler, "isInstalling", false);
-
         assertThrows(KuraException.class, () -> handler.doExec(null, message));
     }
 
     @Test
     public void testDoExecInstallDownloaded() throws Exception {
 
-        CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2() {
-
-            @Override
-            protected File getDpDownloadFile(final DeploymentPackageInstallOptions options) throws IOException {
-                String dpName = FileUtilities.getFileName(options.getDpName(), options.getDpVersion(), ".dp");
-                String packageFilename = new StringBuilder().append(CloudDeploymentHandlerV2Test.this.directory).append(File.separator).append(dpName)
-                        .toString();
-                return new File(packageFilename);
-            }
-        };
+        CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
+        Files.writeString(this.directory.resolve("heater_1.0.0.dp"), "downloaded package fixture");
         this.handlers.add(handler);
 
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
@@ -1137,9 +1185,8 @@ public class CloudDeploymentHandlerV2Test {
         when(dlMock.isAlreadyDownloaded()).thenReturn(true);
         TestUtil.setFieldValue(handler, "downloadImplementation", dlMock);
 
-        TestUtil.setFieldValue(handler, "isInstalling", false);
-
         InstallImpl installImpl = mock(InstallImpl.class);
+        when(installImpl.priorInstall(any())).thenReturn(org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome.ABSENT);
         TestUtil.setFieldValue(handler, "installImplementation", installImpl);
 
         RequestHandlerContext requestContext = new RequestHandlerContext(null, Collections.emptyMap());
@@ -1150,9 +1197,8 @@ public class CloudDeploymentHandlerV2Test {
         assertEquals(KuraResponsePayload.RESPONSE_CODE_OK, resPayload.getResponseCode(), "Response code should match expected");
 
         awaitTask(handler, "installerFuture");
-        verify(installImpl).installDp(any(), any());
-        assertNull(TestUtil.getFieldValue(handler, "installOptions"));
-        assertFalse((boolean) TestUtil.getFieldValue(handler, "isInstalling"));
+        verify(installImpl).installDpAndReport(any(), any());
+        assertNull(TestUtil.getFieldValue(handler, "activeMaintenance"));
     }
 
     @Test
@@ -1324,6 +1370,9 @@ public class CloudDeploymentHandlerV2Test {
             }
         };
         this.handlers.add(handler);
+        SystemService system = mock(SystemService.class);
+        when(system.getProperties()).thenReturn(new Properties());
+        handler.setSystemService(system);
 
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
@@ -1381,6 +1430,9 @@ public class CloudDeploymentHandlerV2Test {
             }
         };
         this.handlers.add(handler);
+        SystemService system = mock(SystemService.class);
+        when(system.getProperties()).thenReturn(new Properties());
+        handler.setSystemService(system);
 
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
@@ -1423,6 +1475,113 @@ public class CloudDeploymentHandlerV2Test {
         awaitTask(handler, "downloaderFuture");
         verify(dlMock).downloadDeploymentPackageInternal();
         assertNull(TestUtil.getFieldValue(handler, "pendingPackageUrl"));
+    }
+
+    private KuraMessage maintenanceRequest(String action, String name, long job) {
+        var payload = new KuraRequestPayload();
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_NAME, name);
+        payload.addMetric(DeploymentPackageOptions.METRIC_DP_VERSION, "1.0.0");
+        payload.addMetric(DeploymentPackageOptions.METRIC_JOB_ID, job);
+        payload.addMetric(DeploymentPackageInstallOptions.METRIC_DP_INSTALL_SYSTEM_UPDATE, false);
+        return new KuraMessage(payload, Map.of(ARGS_KEY.value(), List.of(action)));
+    }
+
+    @Test
+    void queuedInstallRetainsItsOriginalJobAndRejectsOtherMaintenance() throws Exception {
+        Path input = Files.createFile(this.directory.resolve("original.dp"));
+        CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2() {
+            @Override
+            protected File getDpDownloadFile(DeploymentPackageInstallOptions options) {
+                return input.toFile();
+            }
+        };
+        this.handlers.add(handler);
+        handler.setDataTransportService(mock(DataTransportService.class));
+        handler.setDeploymentHookManager(mock(DeploymentHookManager.class));
+        TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
+        var installer = mock(InstallImpl.class);
+        when(installer.priorInstall(any())).thenReturn(org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome.ABSENT);
+        TestUtil.setFieldValue(handler, "installImplementation", installer);
+        var context = new RequestHandlerContext(null, Collections.emptyMap());
+        var queued = new CountDownLatch(1);
+        this.testExecutor.submit(() -> queued.await(5, TimeUnit.SECONDS));
+        try {
+            handler.doExec(context, maintenanceRequest("install", "first", 501));
+            assertThrows(KuraException.class, () -> handler.doExec(context, maintenanceRequest("install", "second", 502)));
+            assertThrows(KuraException.class, () -> handler.doExec(context, maintenanceRequest("uninstall", "first", 503)));
+            verify(installer).priorInstall(org.mockito.ArgumentMatchers.argThat(o -> o.getJobId() == 501L));
+            org.mockito.Mockito.verifyNoMoreInteractions(installer);
+            var download = new DeploymentPackageInstallOptions("download", "1.0.0");
+            handler.installDownloadedFile(input.toFile(), download);
+            verify(installer).installFailedAsync(eq(download), eq("original.dp"), any(KuraException.class));
+            verify(installer, never()).installDpAndReport(any(), any());
+        } finally {
+            queued.countDown();
+        }
+        awaitTask(handler, "installerFuture");
+        var accepted = org.mockito.ArgumentCaptor.forClass(DeploymentPackageInstallOptions.class);
+        verify(installer).installDpAndReport(accepted.capture(), eq(input.toFile()));
+        assertEquals(501L, accepted.getValue().getJobId());
+        assertEquals("first", accepted.getValue().getDpName());
+    }
+
+    @Test
+    void uninstallHoldsAdmissionUntilItsOwnWorkerExits() throws Exception {
+        var worker = mock(UninstallImpl.class);
+        var handler = new CloudDeploymentHandlerV2() {
+            @Override
+            protected UninstallImpl createUninstallImpl() {
+                return worker;
+            }
+        };
+        this.handlers.add(handler);
+        handler.setDataTransportService(mock(DataTransportService.class));
+        var context = new RequestHandlerContext(null, Collections.emptyMap());
+        var entered = new CountDownLatch(1);
+        var finish = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            entered.countDown();
+            assertTrue(finish.await(5, TimeUnit.SECONDS));
+            return null;
+        }).when(worker).uninstaller(any(), eq("first"));
+        handler.doExec(context, maintenanceRequest("uninstall", "first", 101));
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            assertThrows(KuraException.class, () -> handler.doExec(context, maintenanceRequest("uninstall", "second", 102)));
+        } finally {
+            finish.countDown();
+        }
+        awaitTask(handler, "installerFuture");
+        verify(worker, never()).uninstaller(any(), eq("second"));
+        handler.doExec(context, maintenanceRequest("uninstall", "next", 103));
+        awaitTask(handler, "installerFuture");
+        verify(worker).uninstaller(any(), eq("next"));
+    }
+
+    @Test
+    void deactivationCancelsQueuedUninstallBeforeDispatch() throws Exception {
+        var worker = mock(UninstallImpl.class);
+        var handler = new CloudDeploymentHandlerV2() {
+            @Override
+            protected UninstallImpl createUninstallImpl() {
+                return worker;
+            }
+        };
+        this.handlers.add(handler);
+        handler.setDataTransportService(mock(DataTransportService.class));
+        var context = new RequestHandlerContext(null, Collections.emptyMap());
+        var release = new CountDownLatch(1);
+        this.testExecutor.submit(() -> release.await(5, TimeUnit.SECONDS));
+        try {
+            handler.doExec(context, maintenanceRequest("uninstall", "cancelled", 601));
+            handler.deactivate(null);
+            assertThrows(KuraException.class, () -> handler.doExec(context, maintenanceRequest("uninstall", "late", 602)));
+        } finally {
+            release.countDown();
+        }
+        this.testExecutor.submit(() -> {}).get(2, TimeUnit.SECONDS);
+        verifyNoInteractions(worker);
+        assertNull(TestUtil.getFieldValue(handler, "activeMaintenance"));
     }
 
     @Test
@@ -1468,8 +1627,7 @@ public class CloudDeploymentHandlerV2Test {
 
         when(dtsMock.getClientId()).thenReturn("ClientId");
 
-        TestUtil.setFieldValue(handler, "isInstalling", false);
-        TestUtil.setFieldValue(handler, "pendingUninstPackageName", "");
+        TestUtil.setFieldValue(handler, "activeMaintenance", new DeploymentPackageInstallOptions("active", "1.0.0"));
 
         assertThrows(KuraException.class, () -> handler.doExec(null, message));
     }
@@ -1509,7 +1667,6 @@ public class CloudDeploymentHandlerV2Test {
 
         when(dtsMock.getClientId()).thenReturn("ClientId");
 
-        TestUtil.setFieldValue(handler, "isInstalling", true);
 
         assertThrows(KuraException.class, () -> handler.doExec(null, message));
     }
@@ -1751,6 +1908,7 @@ public class CloudDeploymentHandlerV2Test {
 
         CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
         this.handlers.add(handler);
+        TestUtil.setFieldValue(handler, "installVerificationDir", this.directory.toString());
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
         final DeploymentHookManager manager = getDeploymentHookManager();
@@ -1799,11 +1957,13 @@ public class CloudDeploymentHandlerV2Test {
     }
 
     @Test
-    public void testDoExecInstallShouldAbortOnPostDownload() throws KuraException, NoSuchFieldException {
+    public void testDoExecInstallShouldAbortOnPostDownload() throws Exception {
         AtomicBoolean hookCalled = new AtomicBoolean();
+        Files.writeString(this.directory.resolve("test-1.0.sh"), "downloaded script fixture");
 
         CloudDeploymentHandlerV2 handler = new CloudDeploymentHandlerV2();
         this.handlers.add(handler);
+        TestUtil.setFieldValue(handler, "installImplementation", mock(InstallImpl.class));
         TestUtil.setFieldValue(handler, COMPONENT_OPTIONS_FIELD, new CloudDeploymentHandlerV2Options(testProperties()));
 
         final DeploymentHookManager manager = getDeploymentHookManager();

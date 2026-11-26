@@ -14,23 +14,25 @@
 package org.eclipse.kura.core.deployment.install;
 
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
-import java.io.FileReader;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Date;
-import java.util.List;
 import java.util.Properties;
-import java.util.function.Consumer;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
-import org.apache.commons.io.FileUtils;
+import org.eclipse.kura.core.deployment.uninstall.DeploymentPackageUninstallOptions;
+import org.eclipse.kura.internal.deployment.registry.CloudInstallReceipt;
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
+import org.eclipse.kura.internal.deployment.registry.CloudUninstallReceipt;
+import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraException;
 import org.eclipse.kura.KuraProcessExecutionErrorException;
@@ -39,11 +41,10 @@ import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.DeploymentPackageOptions;
 import org.eclipse.kura.core.deployment.InstallStatus;
 import org.eclipse.kura.core.deployment.download.DeploymentPackageDownloadOptions;
+import org.eclipse.kura.core.deployment.download.DownloadFileUtilities;
+import org.eclipse.kura.core.deployment.download.SystemUpdateExecution;
+import org.eclipse.kura.core.deployment.download.SystemUpdatePublication;
 import org.eclipse.kura.core.deployment.util.FileUtilities;
-import org.eclipse.kura.core.linux.executor.LinuxSignal;
-import org.eclipse.kura.executor.Command;
-import org.eclipse.kura.executor.CommandExecutorService;
-import org.eclipse.kura.executor.CommandStatus;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.osgi.service.deploymentadmin.DeploymentAdmin;
 import org.osgi.service.deploymentadmin.DeploymentException;
@@ -56,7 +57,6 @@ public class InstallImpl {
     private static final Logger logger = LoggerFactory.getLogger(InstallImpl.class);
 
     private static final int PROGRESS_COMPLETE = 100;
-    private static final String MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED = "Configuration file not specified";
 
     public static final String RESOURCE_INSTALL = "install";
 
@@ -68,14 +68,12 @@ public class InstallImpl {
     private DeploymentPackageInstallOptions options;
     private final CloudDeploymentHandlerV2 callback;
     private DeploymentAdmin deploymentAdmin;
-    private Properties installPersistance;
     private String dpaConfPath;
     private final String installVerifDir;
     private final String installPersistanceDir;
     private String packagesPath;
-    private final CommandExecutorService executorService;
 
-    public InstallImpl(CloudDeploymentHandlerV2 callback, String kuraDataDir, CommandExecutorService executorService) {
+    public InstallImpl(CloudDeploymentHandlerV2 callback, String kuraDataDir) {
         this.callback = callback;
 
         StringBuilder pathSB = new StringBuilder();
@@ -97,22 +95,30 @@ public class InstallImpl {
         if (!installVerificationDir.exists()) {
             installVerificationDir.mkdir();
         }
-
-        this.executorService = executorService;
     }
 
     public String getVerificationDirectory() {
         return this.installVerifDir;
     }
 
+    public <T, E extends Exception> T dispatch(DeploymentPackageRegistry.FelixOperation<T, E> operation)
+            throws IOException, E {
+        return DeploymentPackageRegistry.dispatch(this.dpaConfPath, operation);
+    }
+
+    public CloudUninstallReceipt uninstallReceipt(
+            DeploymentPackageUninstallOptions options) throws IOException {
+        return new CloudUninstallReceipt(this.dpaConfPath, this.packagesPath,
+                options.getJobId(), options.getDpName(), options.getClientId(), options.getRequestClientId(),
+                options.getNotificationPublisherPid());
+    }
+
     public Properties getDeployedPackages() {
-        Properties deployedPackages = new Properties();
-        try (FileInputStream fis = new FileInputStream(this.dpaConfPath);) {
-            deployedPackages.load(fis);
+        try {
+            return DeploymentPackageRegistry.read(this.dpaConfPath, StandardCharsets.ISO_8859_1, this.packagesPath);
         } catch (IOException e) {
-            logger.error("Error opening package configuration file", e);
+            throw new UncheckedIOException(e);
         }
-        return deployedPackages;
     }
 
     public void setOptions(DeploymentPackageInstallOptions options) {
@@ -131,57 +137,139 @@ public class InstallImpl {
         this.dpaConfPath = dpaConfPath;
     }
 
-    public void installDp(DeploymentPackageInstallOptions options, File dpFile) {
-        try {
-            installDeploymentPackageInternal(dpFile);
-            installCompleteAsync(options, dpFile.getName());
-            logger.info("Install completed!");
+    public CloudInstallReceipt installReceipt(DeploymentPackageOptions options) throws IOException {
+        return new CloudInstallReceipt(this.dpaConfPath, this.packagesPath, options.getJobId(), options.getDpName(),
+                options.getClientId(), options.getRequestClientId(), options.getNotificationPublisherPid());
+    }
 
-            if (options.isReboot()) {
-                Thread.sleep(options.getRebootDelay());
-                Consumer<CommandStatus> commandCallback = status -> {
-                    // Do nothing...
-                };
-                this.executorService.execute(new Command(new String[] { "reboot" }), commandCallback);
-            }
-        } catch (Exception e) {
-            logger.info("Install failed!");
-            installFailedAsync(options, dpFile.getName(), e);
+    public Outcome priorInstall(DeploymentPackageInstallOptions options) throws IOException {
+        // An original request cannot exist before the package directory is created.
+        if (Files.notExists(Path.of(this.packagesPath))) {
+            return Outcome.ABSENT;
         }
+        CloudInstallReceipt receipt = installReceipt(options);
+        receipt.bindExecutionOptions(options.getDpVersion(), options.isReboot(), options.getRebootDelay());
+        return receipt.inspect();
+    }
+
+    public void installDp(DeploymentPackageInstallOptions options, File dpFile) {
+        installDpAndReport(options, dpFile);
+    }
+
+    /** True only for a fresh, completed execution that may invoke the post-install hook. */
+    public boolean installDpAndReport(DeploymentPackageInstallOptions options, File dpFile) {
+        final CloudInstallReceipt receipt;
+        try {
+            Files.createDirectories(Path.of(this.packagesPath));
+            receipt = installReceipt(options);
+            receipt.bindExecutionOptions(options.getDpVersion(), options.isReboot(), options.getRebootDelay());
+        } catch (Exception refused) {
+            installFailedAsync(options, dpFile.getName(), refused);
+            return false;
+        }
+        Outcome prior;
+        try {
+            prior = dispatch(() -> {
+                Outcome observed = receipt.inspect();
+                if (observed == Outcome.ABSENT) {
+                    installDeploymentPackageInternal(dpFile, receipt);
+                }
+                return observed;
+            });
+        } catch (Exception failure) {
+            try {
+                prior = receipt.inspect();
+            } catch (IOException unverifiable) {
+                logger.warn("Cannot verify original install job {}", options.getJobId(), unverifiable);
+                prior = Outcome.UNKNOWN;
+            }
+            if (prior == Outcome.ABSENT) {
+                installFailedAsync(options, dpFile.getName(), failure);
+                return false;
+            }
+        }
+        if (prior == Outcome.UNKNOWN) {
+            installUnknownAsync(options, dpFile.getName());
+            return false;
+        }
+        installCompleteAsync(options, dpFile.getName());
+        if (prior == Outcome.ABSENT && options.isReboot()) {
+            this.callback.rebootAfterDeployment(options.getRebootDelay());
+        }
+        return prior == Outcome.ABSENT;
+    }
+
+    public void checkSystemUpdatePublication(File script, long job) throws IOException {
+        Path path = systemUpdatePath(script);
+        try (SystemUpdatePublication publication = openPublication(path)) {
+            publication.admitExecution(path, job).requireUnclaimedUpdate();
+        }
+    }
+
+    private SystemUpdatePublication openPublication(Path path) throws IOException {
+        return SystemUpdatePublication.open(Path.of(this.installVerifDir), path.getFileName().toString());
+    }
+
+    private static Path systemUpdatePath(File script) throws IOException {
+        Path original = script.toPath().toAbsolutePath();
+        Path path = original.getParent().toRealPath().resolve(original.getFileName());
+        if (!DownloadFileUtilities.existsAsRegularFile(path)) {
+            throw new IOException("The SystemUpdate script is unavailable");
+        }
+        return path;
     }
 
     public void installSh(DeploymentPackageOptions options, File shFile) throws KuraException {
-
-        updateInstallPersistance(shFile.getName(), options);
-
-        // Script Exec
-        CommandStatus status;
-        String shFilePath;
+        boolean withoutVerifier;
         try {
-            shFilePath = shFile.getCanonicalPath();
+            Path path = systemUpdatePath(shFile);
+            try (SystemUpdatePublication publication = openPublication(path)) {
+                SystemUpdateExecution execution = publication.admitExecution(path, options.getJobId());
+                execution.requireUnclaimedUpdate();
+                withoutVerifier = !execution.hasVerifier();
+                updateInstallPersistance(shFile.getName(), options);
+                try {
+                    execution.runUpdate();
+                } catch (IOException | RuntimeException e) {
+                    throw new SystemUpdateUncertainException(e);
+                }
+            }
         } catch (IOException e) {
-            throw new KuraProcessExecutionErrorException(e, "Failed to get script path");
+            throw new KuraProcessExecutionErrorException(e, "SystemUpdate publication is unavailable");
         }
-
-        Command command = new Command(new String[] { "chmod", "700", shFilePath });
-        command.setTimeout(60);
-        status = this.executorService.execute(command);
-        if (!status.getExitStatus().isSuccessful()) {
-            throw new KuraProcessExecutionErrorException("Failed to change file mode");
+        if (withoutVerifier) {
+            installCompleteAsync(options, shFile.getName());
         }
+    }
 
-        status = this.executorService.execute(new Command(new String[] { shFilePath }));
-        if (!status.getExitStatus().isSuccessful()) {
-            throw new KuraProcessExecutionErrorException("Failed to execute script");
+    public static final class SystemUpdateUncertainException extends KuraException {
+
+        private static final long serialVersionUID = 1L;
+
+        private SystemUpdateUncertainException(Throwable cause) {
+            super(KuraErrorCode.PROCESS_EXECUTION_ERROR, cause, "SystemUpdate completion is UNKNOWN");
         }
+    }
 
+    public void installUnknownAsync(DeploymentPackageOptions options, String dpName) {
+        KuraInstallPayload notify = new KuraInstallPayload(options.getClientId());
+        notify.setTimestamp(new Date());
+        notify.setInstallStatus(InstallStatus.UNKNOWN.getStatusString());
+        notify.setInstallProgress(0);
+        notify.setJobId(options.getJobId());
+        notify.setDpName(dpName);
+        this.callback.publishMessage(options, notify, RESOURCE_INSTALL);
     }
 
     public void installInProgressSyncMessage(KuraResponsePayload respPayload) {
+        installInProgressSyncMessage(respPayload, this.options);
+    }
+
+    public void installInProgressSyncMessage(KuraResponsePayload respPayload, DeploymentPackageInstallOptions options) {
         respPayload.setTimestamp(new Date());
         respPayload.addMetric(KuraInstallPayload.METRIC_INSTALL_STATUS, InstallStatus.IN_PROGRESS.getStatusString());
-        respPayload.addMetric(KuraInstallPayload.METRIC_DP_NAME, this.options.getDpName());
-        respPayload.addMetric(KuraInstallPayload.METRIC_DP_VERSION, this.options.getDpVersion());
+        respPayload.addMetric(KuraInstallPayload.METRIC_DP_NAME, options.getDpName());
+        respPayload.addMetric(KuraInstallPayload.METRIC_DP_VERSION, options.getDpVersion());
     }
 
     public void installIdleSyncMessage(KuraResponsePayload respPayload) {
@@ -216,283 +304,112 @@ public class InstallImpl {
 
     public void sendInstallConfirmations(String notificationPublisherPid,
             CloudNotificationPublisher notificationPublisher) {
-        logger.info("Ready to send Confirmations");
-
-        File verificationDir = new File(this.installVerifDir);
-        if (verificationDir.listFiles() != null) {
-
-            for (File fileEntry : verificationDir.listFiles()) {
-                if (fileEntry.isFile() && (fileEntry.getName().endsWith(".sh") || fileEntry.getName().endsWith(".bat"))
-                        && isCorrectNotificationPublisher(notificationPublisherPid, fileEntry.getName())) {
-                    runScriptAndNotify(notificationPublisher, fileEntry);
-
+        File[] entries = new File(this.installVerifDir).listFiles();
+        if (entries == null) {
+            return;
+        }
+        for (File entry : entries) {
+            String name = entry.getName();
+            Path path = entry.toPath();
+            if (name.endsWith(".sh" + SystemUpdatePublication.VERIFIER_SUFFIX)
+                    && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+                try (SystemUpdatePublication publication = SystemUpdatePublication.openVerifier(path)) {
+                    SystemUpdateExecution execution = publication.admitVerification();
+                    if (execution.canVerify()) {
+                        publishAfterVerification(notificationPublisherPid, notificationPublisher, name, execution);
+                    }
+                } catch (IOException | RuntimeException e) {
+                    logger.warn("SystemUpdate verifier is held for local inspection: {}", name, e);
                 }
             }
         }
     }
 
-    private void runScriptAndNotify(CloudNotificationPublisher notificationPublisher, File fileEntry) {
-        logger.info("running verifier {}", fileEntry);
-
-        CommandStatus status;
-        String fileEntryPath = "";
+    private void publishAfterVerification(String publisherPid, CloudNotificationPublisher publisher, String name,
+            SystemUpdateExecution execution) throws IOException {
+        String script = name.substring(0, name.length() - SystemUpdatePublication.VERIFIER_SUFFIX.length());
+        Path metadataPath = Path.of(this.installPersistanceDir).resolve(script + PERSISTANCE_SUFFIX);
+        if (!DownloadFileUtilities.existsAsRegularFile(metadataPath)) {
+            throw new IOException("Original SystemUpdate notification document is missing");
+        }
+        Properties metadata = new Properties();
+        try (var input = Files.newInputStream(metadataPath, LinkOption.NOFOLLOW_LINKS)) {
+            metadata.load(input);
+        }
+        if (!Long.toString(execution.jobId()).equals(metadata.getProperty(DeploymentPackageOptions.METRIC_JOB_ID))
+                || !script.equals(metadata.getProperty(PERSISTANCE_FILE_NAME))) {
+            throw new IOException("SystemUpdate notification document differs from the original job");
+        }
+        if (!publisherPid.equals(metadata.getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY))) {
+            return;
+        }
+        var options = new DeploymentPackageDownloadOptions(
+                metadata.getProperty(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI),
+                metadata.getProperty(DeploymentPackageOptions.METRIC_DP_NAME),
+                metadata.getProperty(DeploymentPackageOptions.METRIC_DP_VERSION));
+        options.setJobId(execution.jobId());
+        options.setClientId(metadata.getProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID));
+        options.setRequestClientId(metadata.getProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID));
+        options.setNotificationPublisherPid(publisherPid);
+        options.setNotificationPublisher(publisher);
         try {
-            fileEntryPath = fileEntry.getCanonicalPath();
-        } catch (IOException e) {
-            logger.error("Failed to get script path");
+            execution.runVerifier();
+        } catch (IOException | RuntimeException e) {
+            installUnknownAsync(options, script);
+            throw e;
         }
-
-        Command command = new Command(new String[] { "chmod", "700", fileEntryPath });
-        command.setTimeout(60);
-        status = this.executorService.execute(command);
-        if (!status.getExitStatus().isSuccessful()) {
-            logger.error("Failed to change file mode");
-        }
-
-        String[] commandLine = { fileEntryPath };
-        try {
-            status = this.executorService.execute(new Command(commandLine));
-            if (status.getExitStatus().isSuccessful()) {
-                sendSysUpdateSuccess(fileEntry.getName(), notificationPublisher);
-            } else {
-                sendSysUpdateFailure(fileEntry.getName(), notificationPublisher);
-            }
-        } catch (final Exception e) {
-            logger.warn("failed to publish completion status", e);
-        } finally {
-            this.executorService.kill(commandLine, LinuxSignal.SIGKILL);
-            try {
-                Files.delete(fileEntry.toPath());
-            } catch (IOException e) {
-                logger.error("Cannot delete file {}", fileEntry, e);
-            }
-        }
+        installCompleteAsync(options, script);
     }
 
-    private DeploymentPackage installDeploymentPackageInternal(File fileReference)
+    private DeploymentPackage installDeploymentPackageInternal(File fileReference, CloudInstallReceipt receipt)
             throws DeploymentException, IOException {
-
-        DeploymentPackage dp = null;
-        File downloadedFile = fileReference;
-        StringBuilder dpPersistentFilePath = new StringBuilder();
-
-        try (InputStream dpInputStream = new FileInputStream(downloadedFile);) {
-
-            dp = this.deploymentAdmin.installDeploymentPackage(dpInputStream);
-
-            dpPersistentFilePath.append(this.packagesPath);
-            dpPersistentFilePath.append(File.separator);
-            dpPersistentFilePath
-                    .append(FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_"));
-            File dpPersistentFile = new File(dpPersistentFilePath.toString());
-            
-            boolean isDownloadedInPersistentPath = downloadedFile.getCanonicalPath()
-                    .equals(dpPersistentFile.getCanonicalPath());
-
-            if (!isDownloadedInPersistentPath) {
-                logger.info("Moving downloaded DP from '{}' to '{}'.", downloadedFile.getCanonicalPath(),
-                        dpPersistentFile.getCanonicalPath());
-                Files.deleteIfExists(dpPersistentFile.toPath());
-                FileUtils.moveFile(downloadedFile, dpPersistentFile);
-            }
-
-            addPackageToConfFile(dp.getName(), "file:" + dpPersistentFilePath.toString());
-        } catch (IOException ex) {
-            logger.error("Unable to move downloaded DP from '" + downloadedFile.getCanonicalPath() + "' to '"
-                    + dpPersistentFilePath.toString() + "'.", ex);
-            throw ex;
-        } finally {
-            if (!downloadedFile.getCanonicalPath().equals(dpPersistentFilePath.toString())) {
-                downloadedFile.delete();
-            }
+        Path staged = receipt.issue(fileReference.toPath());
+        try (InputStream input = Files.newInputStream(staged, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            DeploymentPackage dp = this.deploymentAdmin.installDeploymentPackage(input);
+            String archive = FileUtilities.getFileName(dp.getName(), dp.getVersion().toString(), ".dp", "_");
+            receipt.complete(dp.getName(), Path.of(this.packagesPath, archive), StandardCharsets.ISO_8859_1);
+            return dp;
         }
-
-        return dp;
     }
 
-    private void updateInstallPersistance(String fileName, DeploymentPackageOptions options) {
-        this.installPersistance = new Properties();
-        this.installPersistance.setProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID, options.getClientId());
-        this.installPersistance.setProperty(DeploymentPackageOptions.METRIC_JOB_ID, Long.toString(options.getJobId()));
-        this.installPersistance.setProperty(DeploymentPackageOptions.METRIC_DP_NAME, fileName);
-        this.installPersistance.setProperty(DeploymentPackageOptions.METRIC_DP_VERSION, options.getDpVersion());
-        this.installPersistance.setProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID,
-                options.getRequestClientId());
-        this.installPersistance.setProperty(PERSISTANCE_FILE_NAME, fileName);
-        this.installPersistance.setProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY,
+    private void updateInstallPersistance(String fileName, DeploymentPackageOptions options) throws IOException {
+        Properties metadata = new Properties();
+        metadata.setProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID, options.getClientId());
+        metadata.setProperty(DeploymentPackageOptions.METRIC_JOB_ID, Long.toString(options.getJobId()));
+        metadata.setProperty(DeploymentPackageOptions.METRIC_DP_NAME, fileName);
+        metadata.setProperty(DeploymentPackageOptions.METRIC_DP_VERSION, options.getDpVersion());
+        metadata.setProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID, options.getRequestClientId());
+        metadata.setProperty(PERSISTANCE_FILE_NAME, fileName);
+        metadata.setProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY,
                 options.getNotificationPublisherPid());
 
-        if (this.installPersistanceDir == null) {
-            logger.warn(MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED);
-            return;
-        }
-
-        StringBuilder pathSB = new StringBuilder();
-        pathSB.append(this.installPersistanceDir);
-        pathSB.append(File.separator);
-        pathSB.append(fileName);
-        pathSB.append(PERSISTANCE_SUFFIX);
-        String persistanceFile = pathSB.toString();
-        try (FileOutputStream fos = new FileOutputStream(persistanceFile);) {
-            this.installPersistance.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
-        } catch (IOException e) {
-            logger.error("Error writing remote install configuration file", e);
+        Path directory = Path.of(this.installPersistanceDir);
+        Path temporary = Files.createTempFile(directory, ".install-", ".pending");
+        try {
+            try (var output = new FileOutputStream(temporary.toFile())) {
+                metadata.store(output, null);
+                output.flush();
+                output.getFD().sync();
+            }
+            Files.move(temporary, directory.resolve(fileName + PERSISTANCE_SUFFIX), StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING);
+            try (FileChannel descriptor = FileChannel.open(directory, StandardOpenOption.READ)) {
+                descriptor.force(true);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 
-    private void addPackageToConfFile(String packageName, String packageUrl) {
-        Properties deployedPackages = getDeployedPackages();
-        deployedPackages.setProperty(packageName, packageUrl);
-
-        if (this.dpaConfPath == null) {
-            logger.warn(MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED);
-            return;
-        }
-
-        try (FileOutputStream fos = new FileOutputStream(this.dpaConfPath);) {
-            deployedPackages.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
-        } catch (IOException e) {
-            logger.error("Error writing package configuration file", e);
-        }
+    public void removeRegisteredPackage(String name, String url) throws IOException {
+        DeploymentPackageRegistry.removeRegistered(this.dpaConfPath, StandardCharsets.ISO_8859_1, name, url);
     }
 
     public void removePackageFromConfFile(String packageName) {
-        Properties deployedPackages = getDeployedPackages();
-        deployedPackages.remove(packageName);
-
-        if (this.dpaConfPath == null) {
-            logger.warn(MESSAGE_CONFIGURATION_FILE_NOT_SPECIFIED);
-            return;
-        }
-
-        try (FileOutputStream fos = new FileOutputStream(this.dpaConfPath)) {
-            deployedPackages.store(fos, null);
-            fos.flush();
-            fos.getFD().sync();
+        try {
+            DeploymentPackageRegistry.update(this.dpaConfPath, StandardCharsets.ISO_8859_1, packageName, null);
         } catch (IOException e) {
-            logger.error("Error writing package configuration file", e);
+            throw new UncheckedIOException(e);
         }
-    }
-
-    private void sendSysUpdateSuccess(String verificationFileName, CloudNotificationPublisher notificationPublisher)
-            throws IOException {
-        logger.info("Publishing success notification for verifier {}...", verificationFileName);
-
-        final File fileEntry = findPersistenceFileFromVerificationFile(verificationFileName);
-
-        Properties downloadProperties = loadInstallPersistance(fileEntry);
-        String deployUrl = downloadProperties.getProperty(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI);
-        String dpName = downloadProperties.getProperty(DeploymentPackageOptions.METRIC_DP_NAME);
-        String dpVersion = downloadProperties.getProperty(DeploymentPackageOptions.METRIC_DP_VERSION);
-        String clientId = downloadProperties.getProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID);
-        Long jobId = Long.valueOf(downloadProperties.getProperty(DeploymentPackageOptions.METRIC_JOB_ID));
-        String fileSystemFileName = downloadProperties.getProperty(PERSISTANCE_FILE_NAME);
-        String requestClientId = downloadProperties.getProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID);
-
-        String notificationPid = downloadProperties
-                .getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY);
-
-        DeploymentPackageDownloadOptions deployOptions = new DeploymentPackageDownloadOptions(deployUrl, dpName,
-                dpVersion);
-        deployOptions.setClientId(clientId);
-        deployOptions.setJobId(jobId);
-        deployOptions.setRequestClientId(requestClientId);
-        deployOptions.setNotificationPublisherPid(notificationPid);
-        deployOptions.setNotificationPublisher(notificationPublisher);
-
-        installCompleteAsync(deployOptions, fileSystemFileName);
-        Files.delete(fileEntry.toPath());
-
-        logger.info("Publishing success notification for verifier {}...done", verificationFileName);
-    }
-
-    private void sendSysUpdateFailure(String verificationFileName, CloudNotificationPublisher notificationPublisher)
-            throws IOException {
-        logger.info("Publishing failure notification for verifier {}...", verificationFileName);
-
-        final File fileEntry = findPersistenceFileFromVerificationFile(verificationFileName);
-
-        Properties downloadProperties = loadInstallPersistance(fileEntry);
-        String deployUrl = downloadProperties.getProperty(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI);
-        String dpName = downloadProperties.getProperty(DeploymentPackageOptions.METRIC_DP_NAME);
-        String dpVersion = downloadProperties.getProperty(DeploymentPackageOptions.METRIC_DP_VERSION);
-        String clientId = downloadProperties.getProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID);
-        Long jobId = Long.valueOf(downloadProperties.getProperty(DeploymentPackageOptions.METRIC_JOB_ID));
-        String fileSystemFileName = downloadProperties.getProperty(PERSISTANCE_FILE_NAME);
-        String requestClientId = downloadProperties.getProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID);
-
-        String notificationPid = downloadProperties
-                .getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY);
-
-        DeploymentPackageDownloadOptions deployOptions = new DeploymentPackageDownloadOptions(deployUrl, dpName,
-                dpVersion);
-        deployOptions.setClientId(clientId);
-        deployOptions.setJobId(jobId);
-        deployOptions.setRequestClientId(requestClientId);
-        deployOptions.setNotificationPublisherPid(notificationPid);
-        deployOptions.setNotificationPublisher(notificationPublisher);
-
-        installFailedAsync(deployOptions, fileSystemFileName, new KuraException(KuraErrorCode.INTERNAL_ERROR));
-        Files.delete(fileEntry.toPath());
-
-        logger.info("Publishing failure notification for verifier {}...done", verificationFileName);
-    }
-
-    private File findPersistenceFileFromVerificationFile(final String verificationFileName)
-            throws FileNotFoundException {
-        String executableName = verificationFileName.split("_verifier")[0];
-        File installDir = new File(this.installPersistanceDir);
-
-        for (File fileEntry : installDir.listFiles()) {
-
-            if (fileEntry.isFile() && fileEntry.getName().endsWith(PERSISTANCE_SUFFIX)
-                    && fileEntry.getName().contains(executableName)) {
-                return fileEntry;
-            }
-        }
-
-        throw new FileNotFoundException("Cannot find persistance file for verification file " + verificationFileName);
-    }
-
-    private Properties loadInstallPersistance(File installedDpPersistance) {
-        Properties downloadProperies = new Properties();
-        try (FileReader fr = new FileReader(installedDpPersistance);) {
-            downloadProperies.load(fr);
-        } catch (IOException e) {
-            logger.error("Exception loading install configuration file", e);
-        }
-        return downloadProperies;
-    }
-
-    public boolean isCorrectNotificationPublisher(String pid, String verificationFileName) {
-
-        try (Stream<Path> filesStream = Files.list(Paths.get(this.installPersistanceDir))) {
-            List<Path> availableFiles = filesStream.filter(Files::isRegularFile).filter(filePath -> {
-                boolean isPersistanceFile = filePath.toFile().getName().endsWith(PERSISTANCE_SUFFIX);
-                if (isPersistanceFile) {
-                    Properties downloadProperties = loadInstallPersistance(filePath.toFile());
-                    String notificationPid = downloadProperties
-                            .getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY);
-                    String executableFileName = downloadProperties.getProperty(PERSISTANCE_FILE_NAME);
-                    if (pid.equals(notificationPid) && verificationFileName.contains(executableFileName)) {
-                        return true;
-                    }
-                }
-                return false;
-            }).collect(Collectors.toList());
-
-            boolean result = false;
-            if (!availableFiles.isEmpty()) {
-                result = true;
-            }
-            return result;
-        } catch (IOException e) {
-            logger.info("Unable to parse persistance dir");
-        }
-        return false;
     }
 }

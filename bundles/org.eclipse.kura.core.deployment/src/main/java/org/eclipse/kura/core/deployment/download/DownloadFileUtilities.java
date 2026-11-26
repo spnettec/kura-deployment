@@ -15,52 +15,64 @@ package org.eclipse.kura.core.deployment.download;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 
 import org.eclipse.kura.core.deployment.install.DeploymentPackageInstallOptions;
 import org.eclipse.kura.core.deployment.util.FileUtilities;
 
-public class DownloadFileUtilities extends FileUtilities {
+public final class DownloadFileUtilities {
 
-    // File Management
+    private DownloadFileUtilities() {
+    }
+
     public static File getDpDownloadFile(DeploymentPackageInstallOptions options) throws IOException {
-        String downloadDirectory = options.getDownloadDirectory();
-        String packageFilename;
-        if (!options.getSystemUpdate()) {
-            String dpName = FileUtilities.getFileName(options.getDpName(), options.getDpVersion(), ".dp", "_");
-            packageFilename = new StringBuilder().append(downloadDirectory).append(File.separator).append(dpName)
-                    .toString();
-        } else {
-            String shName = FileUtilities.getFileName(options.getDpName(), options.getDpVersion(), ".sh", "-");
-            packageFilename = new StringBuilder().append(downloadDirectory).append(File.separator).append(shName)
-                    .toString();
-        }
+        boolean script = options.getSystemUpdate();
+        return resolve(options, options.getDownloadDirectory(), script ? ".sh" : ".dp", script ? "-" : "_")
+                .toFile();
+    }
 
-        File localFolder = new File(downloadDirectory);
-        String fileName = validateFileName(packageFilename, localFolder.getPath());
-        return new File(fileName);
+    public static Path getVerifierFile(DeploymentPackageInstallOptions options, String directory) throws IOException {
+        return resolve(options, directory, ".sh_verifier.sh", "-");
     }
 
     public static boolean deleteDownloadedFile(DeploymentPackageInstallOptions options) throws IOException {
-        File file = getDpDownloadFile(options);
-
-        if (file != null && file.exists() && file.isFile()) {
-            return file.delete();
-        }
-
-        return false;
+        return Files.deleteIfExists(getDpDownloadFile(options).toPath());
     }
 
-    private static String validateFileName(String destFileName, String intendedDir) throws IOException {
-        File destFile = new File(destFileName);
-        String filePath = destFile.getCanonicalPath();
+    public static boolean existsAsRegularFile(Path path) throws IOException {
+        try {
+            if (!Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isRegularFile()) {
+                throw new IOException("Deployment artifact must be a regular file");
+            }
+            return true;
+        } catch (NoSuchFileException e) {
+            return false;
+        }
+    }
 
-        File iD = new File(intendedDir);
-        String canonicalID = iD.getCanonicalPath();
+    private static Path resolve(DeploymentPackageInstallOptions options, String directory, String extension,
+            String separator) throws IOException {
+        String name = options.getDpName();
+        String version = options.getDpVersion();
+        validateSegment(name);
+        validateSegment(version);
+        Path parent = Path.of(directory).toRealPath();
+        if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Deployment staging directory is unavailable");
+        }
+        Path target = parent.resolve(FileUtilities.getFileName(name, version, extension, separator));
+        existsAsRegularFile(target);
+        return target;
+    }
 
-        if (filePath.startsWith(canonicalID)) {
-            return filePath;
-        } else {
-            throw new IOException();
+    private static void validateSegment(String value) throws IOException {
+        if (value == null || ".".equals(value) || "..".equals(value)
+                || value.indexOf('/') >= 0 || value.indexOf('\\') >= 0 || value.chars().anyMatch(Character::isISOControl)) {
+            throw new IOException("Invalid deployment artifact name or version");
         }
     }
 }

@@ -12,6 +12,12 @@
  *******************************************************************************/
 package org.eclipse.kura.internal.rest.deployment.agent.test;
 
+import jakarta.ws.rs.container.ContainerRequestContext;
+import org.eclipse.kura.internal.rest.deployment.agent.ConcurrentUploadLimiter;
+import java.util.Map;
+import java.util.HashMap;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -386,7 +392,7 @@ public class DeploymentRestServiceUnitTest {
     private void whenInstallUploadedDeploymentPackageIsCalledWith(EntityPart entityPart, InputStream mockInputStream) {
         try {
             this.resultingDeploymentRequestStatus = this.deploymentRestService
-                    .installUploadedDeploymentPackage(entityPart, mockInputStream);
+                    .installUploadedDeploymentPackage(entityPart, mockInputStream, acceptedUploadContext());
         } catch (Exception e) {
             this.occurredException = e;
         }
@@ -479,6 +485,18 @@ public class DeploymentRestServiceUnitTest {
 
     private void thenDeploymentAgentServiceIsCalledWithURL(String expectedUrl) {
         verify(this.mockDeploymentAgentService, times(1)).getMarketplacePackageDescriptor(expectedUrl);
+    }
+
+
+    private ContainerRequestContext acceptedUploadContext() throws IOException {
+        ConcurrentUploadLimiter limiter = new ConcurrentUploadLimiter();
+        limiter.setDeploymentAgentService(this.mockDeploymentAgentService);
+        Map<String, Object> properties = new HashMap<>();
+        ContainerRequestContext request = mock(ContainerRequestContext.class);
+        doAnswer(i -> properties.put(i.getArgument(0), i.getArgument(1))).when(request).setProperty(anyString(), any());
+        when(request.getProperty(anyString())).thenAnswer(i -> properties.get(i.getArgument(0)));
+        limiter.filter(request);
+        return request;
     }
 
 }

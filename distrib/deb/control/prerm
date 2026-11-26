@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: EPL-2.0
+
+set -eu
+broker=/usr/libexec/kura-filemove/broker.py
+gate=/usr/libexec/kura-filemove/main_maintenance.py
+case "$1" in
+    remove|deconfigure)
+        /usr/bin/python3 -I -B "$gate" check
+        /usr/bin/python3 -I -B "$broker" quiesce "$1"
+        exec /usr/bin/python3 -I -B "$gate" begin "$1"
+        ;;
+    upgrade|failed-upgrade)
+        /usr/bin/python3 -I -B "$gate" check
+        exec /usr/bin/python3 -I -B "$broker" quiesce upgrade
+        ;;
+esac

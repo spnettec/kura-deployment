@@ -9,19 +9,16 @@
 # SPDX-License-Identifier: EPL-2.0
 #
 
+set -o pipefail
+
 case "$1" in
     configure)
         STATUS=install
         ;;
 
-    abort-remove)
-        echo "Uninstallation failed."
-        exit 1
-        ;;
-
-    abort-upgrade)
-        echo "Upgrade failed."
-        exit 1
+    abort-remove|abort-upgrade|abort-deconfigure)
+        /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py configured abort || exit 1
+        exec /usr/bin/python3 -I -B /usr/libexec/kura-filemove/main_maintenance.py release replace remove deconfigure
         ;;
 
     *)
@@ -30,17 +27,28 @@ case "$1" in
         ;;
 esac
 
+/usr/bin/python3 -I -B /usr/libexec/kura-filemove/main_maintenance.py begin replace || exit 1
+
 echo "Installing Kura Deployment addon..."
 export TIMESTAMP=$(date +%Y%m%d%H%M)
 export LOG=/var/log/kura_deployment_install_${TIMESTAMP}.log
 
-bash /opt/eclipse/kura/.data/kura_deployment_install.sh ${STATUS} /opt/eclipse kura 2>&1 | tee -a $LOG | systemd-cat -t Kura
-
-if test -f /tmp/install_error; then
-    echo "Kura Deployment addon installation failed."
-    rm /tmp/install_error
+if ! bash /opt/eclipse/kura/libexec/addons/deployment/kura_deployment_install.sh "${STATUS}" /opt/eclipse kura 2>&1 | tee -a "$LOG" | systemd-cat -t Kura; then
+    echo "Kura deployment addon installation failed."
     exit 1
 fi
 
+if ! /usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py prepare; then
+    echo "Kura protected FileMove preparation failed."
+    exit 1
+fi
+if [ -n "${2-}" ]; then
+    activation=upgrade
+else
+    activation=fresh
+fi
+/usr/bin/python3 -I -B /usr/libexec/kura-filemove/broker.py configured "$activation" || exit 1
+
+/usr/bin/python3 -I -B /usr/libexec/kura-filemove/main_maintenance.py release replace || exit 1
 echo "Kura Deployment addon installation completed."
 exit 0

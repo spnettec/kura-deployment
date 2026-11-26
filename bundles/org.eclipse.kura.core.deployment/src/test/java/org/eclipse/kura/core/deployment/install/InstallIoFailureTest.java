@@ -51,7 +51,7 @@ class InstallIoFailureTest {
     }
 
     @Test
-    void failedArtifactPersistenceMustPublishFailure() throws Exception {
+    void invalidPackageDirectoryMustRefuseBeforeFelix() throws Exception {
         InstallImpl installer = installer();
         Path source = Files.writeString(this.workDir.resolve("download.dp"), "test package bytes");
         Path blockedDirectory = Files.writeString(this.workDir.resolve("packages"), "not a directory");
@@ -63,14 +63,14 @@ class InstallIoFailureTest {
 
         installer.installDp(this.options, source.toFile());
 
-        verify(this.deploymentAdmin).installDeploymentPackage(any());
+        verifyNoInteractions(this.deploymentAdmin);
         assertFailurePublished();
     }
 
     private InstallImpl installer() {
         this.options.setJobId(1234L);
         this.options.setClientId("test-client");
-        InstallImpl installer = new InstallImpl(this.callback, this.workDir.toString(), null);
+        InstallImpl installer = new InstallImpl(this.callback, this.workDir.toString());
         installer.setDeploymentAdmin(this.deploymentAdmin);
         installer.setPackagesPath(this.workDir.toString());
         installer.setDpaConfPath(this.workDir.resolve("packages.properties").toString());

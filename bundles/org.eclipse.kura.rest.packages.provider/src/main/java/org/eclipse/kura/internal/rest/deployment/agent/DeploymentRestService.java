@@ -52,6 +52,8 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.EntityPart;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
@@ -209,60 +211,98 @@ public class DeploymentRestService {
     @POST
     @RolesAllowed("deploy")
     @Path("/_upload")
+    @LimitConcurrentUploads
+    @LimitMultipartRequestEntitySize
     @Produces(MediaType.APPLICATION_JSON)
     @Consumes(MediaType.MULTIPART_FORM_DATA)
-    public DeploymentRequestStatus installUploadedDeploymentPackage(@FormParam("file") EntityPart part,
-            @FormParam("file") InputStream uploadedInputStream) {
+    public DeploymentRequestStatus installMultipartDeploymentPackage(List<EntityPart> parts,
+            @Context ContainerRequestContext requestContext) throws IOException {
+        // The standard entity-list reader handles a missing file without the
+        // nullable @FormParam EntityPart injection failure in Jersey 3.1.9.
+        EntityPart file = parts == null ? null : parts.stream()
+                .filter(part -> "file".equals(part.getName())).findFirst().orElse(null);
+        return installUploadedDeploymentPackage(file, file == null ? null : file.getContent(), requestContext);
+    }
+
+    public DeploymentRequestStatus installUploadedDeploymentPackage(EntityPart part,
+            InputStream uploadedInputStream, ContainerRequestContext requestContext) {
+
+        logger.info("received package upload");
 
         final Optional<String> filename = Optional.ofNullable(part).flatMap(EntityPart::getFileName);
 
         if (!filename.isPresent()) {
-            throw new WebApplicationException(Response.status(Response.Status.BAD_REQUEST).type(MediaType.TEXT_PLAIN)
-                    .entity("Missing file").build());
+            // the upload slot, if any, is released by the concurrent upload limiter when the response is sent
+            throw new WebApplicationException(Response.status(Response.Status.BAD_REQUEST)
+                    .type(MediaType.TEXT_PLAIN)
+                    .entity("Missing file")
+                    .build());
         }
+
+        final ConcurrentUploadLimiter.Guard guard = ConcurrentUploadLimiter.guardFromContext(requestContext)
+                .orElseThrow(() -> new IllegalStateException("concurrent upload guard has not been set"));
 
         final String uploadedFileName = filename.get();
-        final String uploadedFileLocation = System.getProperty(JAVA_IO_TMPDIR) + File.separator + UUID.randomUUID()
-                + ".dp";
+        File file = null;
 
         try {
-            Files.deleteIfExists(Paths.get(uploadedFileLocation));
-        } catch (IOException e) {
-            logger.warn("Cannot delete file: {}", uploadedFileLocation);
-            throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
-                    .type(MediaType.TEXT_PLAIN).entity(ERROR_INSTALLING_PACKAGE + uploadedFileName).build());
-        }
+            final String uploadedFileLocation =
+                    System.getProperty(JAVA_IO_TMPDIR) + File.separator + UUID.randomUUID() + ".dp";
 
-        File file = new File(uploadedFileLocation);
-        try {
-            if (!file.createNewFile()) {
-                throw new IOException("File " + uploadedFileLocation + " was not created");
+            try {
+                Files.deleteIfExists(Paths.get(uploadedFileLocation));
+            } catch (IOException e) {
+                logger.warn("Cannot delete file: {}", uploadedFileLocation);
+                throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
+                        .type(MediaType.TEXT_PLAIN)
+                        .entity(ERROR_INSTALLING_PACKAGE + uploadedFileName)
+                        .build());
             }
-            file.deleteOnExit();
-        } catch (IOException e) {
-            logger.warn("Cannot create file: {}, caused by", file, e);
-            throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
-                    .type(MediaType.TEXT_PLAIN).entity(ERROR_INSTALLING_PACKAGE + uploadedFileName).build());
-        }
 
-        try {
-            FileOutputStream os = new FileOutputStream(file);
-            IOUtils.copy(uploadedInputStream, os);
-            os.close();
-        } catch (IOException e) {
-            logger.warn("Error writing file to : {}, caused by", file.getAbsolutePath(), e);
-            throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
-                    .type(MediaType.TEXT_PLAIN).entity(ERROR_INSTALLING_PACKAGE + uploadedFileName).build());
-        }
-        logger.info("Deployment package \"{}\" uploaded to: {}", uploadedFileName, file.getAbsolutePath());
+            file = new File(uploadedFileLocation);
+            try {
+                if (!file.createNewFile()) {
+                    throw new IOException("File " + uploadedFileLocation + " was not created");
+                }
+                file.deleteOnExit();
+            } catch (IOException e) {
+                logger.warn("Cannot create file: {}, caused by", file, e);
+                throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
+                        .type(MediaType.TEXT_PLAIN)
+                        .entity(ERROR_INSTALLING_PACKAGE + uploadedFileName)
+                        .build());
+            }
 
-        try {
-            String fileUrl = file.toURI().toURL().toString();
-            this.deploymentAgentService.installDeploymentPackageAsync(fileUrl);
-        } catch (Exception e) {
-            logger.warn("Cannot install deployment package : {}, caused by", uploadedFileName, e);
-            throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
-                    .type(MediaType.TEXT_PLAIN).entity(ERROR_INSTALLING_PACKAGE + uploadedFileName).build());
+            try (FileOutputStream os = new FileOutputStream(file);
+                    InputStream in = uploadedInputStream) {
+                IOUtils.copy(in, os);
+            } catch (IOException e) {
+                logger.warn("Error writing file to : {}, caused by", file.getAbsolutePath(), e);
+                throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
+                        .type(MediaType.TEXT_PLAIN)
+                        .entity(ERROR_INSTALLING_PACKAGE + uploadedFileName)
+                        .build());
+            }
+            logger.info("Deployment package \"{}\" uploaded to: {}", uploadedFileName, file.getAbsolutePath());
+
+            try {
+                String fileUrl = file.toURI().toURL().toString();
+
+                guard.onInstallStarting(fileUrl);
+                this.deploymentAgentService.installDeploymentPackageAsync(fileUrl);
+                guard.onInstallStarted(fileUrl);
+
+            } catch (Exception e) {
+                guard.onFailure();
+                logger.warn("Cannot install deployment package : {}, caused by", uploadedFileName, e);
+                throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
+                        .type(MediaType.TEXT_PLAIN)
+                        .entity(ERROR_INSTALLING_PACKAGE + uploadedFileName)
+                        .build());
+            }
+        } catch (final Exception e) {
+            deleteUploadedFile(file);
+            throw e;
         }
 
         return DeploymentRequestStatus.REQUEST_RECEIVED;
@@ -295,5 +335,17 @@ public class DeploymentRestService {
         }
 
         return DeploymentRequestStatus.REQUEST_RECEIVED;
+    }
+
+    private static void deleteUploadedFile(File file) {
+        if (file == null) {
+            return;
+        }
+
+        try {
+            Files.deleteIfExists(file.toPath());
+        } catch (IOException e) {
+            logger.warn("Cannot delete uploaded file: {}", file.getAbsolutePath(), e);
+        }
     }
 }
