@@ -112,10 +112,14 @@ public class DeploymentRestServiceUnitTest {
         givenDeploymentRestService();
         givenDeploymentAgentServiceThrowsExceptionOnInstall();
 
-        whenAnInstallationRequestIsIssuedFor("testPackage");
+        String packageUrl = "https://example.invalid/package.dp?ticket=fixture-marker";
+        whenAnInstallationRequestIsIssuedFor(packageUrl);
 
         thenExceptionOccurred(WebApplicationException.class);
-        thenDeploymentAgentServiceIsCalledToInstallUrl("testPackage");
+        thenDeploymentAgentServiceIsCalledToInstallUrl(packageUrl);
+        WebApplicationException error = (WebApplicationException) this.occurredException;
+        assertEquals(500, error.getResponse().getStatus());
+        assertEquals("Error installing deployment package", error.getResponse().getEntity());
     }
 
     @Test

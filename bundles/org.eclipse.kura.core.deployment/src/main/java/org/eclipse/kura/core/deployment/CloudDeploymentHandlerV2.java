@@ -581,7 +581,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         }
 
         if (pendingPackageUrl != null) {
-            logger.info("Another request seems for the same URL is pending: {}.", pendingPackageUrl);
+            logger.info("Another deployment package download is pending");
 
             response.setResponseCode(KuraResponsePayload.RESPONSE_CODE_ERROR);
             response.setTimestamp(new Date());
@@ -612,7 +612,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             return response;
         }
 
-        logger.info("About to download and install package at URL {}", options.getDeployUri());
+        logger.info("Preparing deployment package download");
 
         try {
             final DeploymentHook deploymentHook = options.getDeploymentHook();
@@ -637,21 +637,21 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             options.setNotificationPublisher(requestContext.getNotificationPublisher());
             options.setNotificationPublisherPid(notificationPublisherPid);
 
-            logger.info("Downloading package from URL: {}", options.getDeployUri());
+            logger.info("Downloading deployment package");
 
             this.downloaderFuture = executor.submit(() -> {
                 try {
 
                     downloadImplementation.downloadDeploymentPackageInternal();
                 } catch (KuraException e) {
-                    logger.warn("deployment package download failed", e);
+                    logger.warn("Deployment package download failed ({})", e.getCode());
                 } finally {
                     pendingPackageUrl = null;
                 }
             });
 
         } catch (Exception e) {
-            logger.error("Failed to download and install package at URL {}: {}", options.getDeployUri(), e);
+            logger.error("Failed to schedule deployment package download ({})", e.getClass().getSimpleName());
 
             pendingPackageUrl = null;
 

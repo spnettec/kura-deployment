@@ -237,10 +237,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
         try {
             this.executor.submit(() -> {
                 try {
-                    logger.info("About to install package at URL {}", url);
+                    logger.info("Starting deployment package installation");
                     execInstall(url, preserveRegisteredArchive);
                 } catch (final Exception e) {
-                    logger.error("Unexpected exception installing {}", url, e);
+                    logger.error("Unexpected deployment package installation failure ({})", e.getClass().getSimpleName());
                 }
             });
         } catch (RejectedExecutionException rejected) {
@@ -426,11 +426,10 @@ public class DeploymentAgent implements DeploymentAgentService, ConfigurableComp
             dp = installDeploymentPackageInternal(url, preserveRegisteredArchive);
         } catch (Exception e) {
             ex = e;
-            logger.error("Exception installing package at URL {}", url, e);
+            logger.error("Deployment package installation failed ({})", e.getClass().getSimpleName());
         } finally {
             boolean successful = dp != null;
-            logger.info("Posting INSTALLED event for package at URL {}: {}", url,
-                    successful ? "successful" : "unsuccessful");
+            logger.info("Posting deployment package INSTALLED event: {}", successful ? "successful" : "unsuccessful");
             synchronized (this.instPackageUrls) {
                 this.instPackageUrls.remove(url);
             }

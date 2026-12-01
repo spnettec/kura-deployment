@@ -149,9 +149,9 @@ public class DeploymentRestService {
         try {
             descriptor = this.deploymentAgentService.getMarketplacePackageDescriptor(descriptorUrl);
         } catch (Exception e) {
-            logger.warn("Error checking package descriptor for {}. Caused by ", url, e);
+            logger.warn("Error checking marketplace package descriptor ({})", e.getClass().getSimpleName());
             throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
-                    .type(MediaType.TEXT_PLAIN).entity("Error checking package descriptor for " + url).build());
+                    .type(MediaType.TEXT_PLAIN).entity("Error checking marketplace package descriptor").build());
         }
 
         return descriptor;
@@ -191,7 +191,7 @@ public class DeploymentRestService {
             this.deploymentAgentService.installDeploymentPackageAsync(url);
         } catch (Exception e) {
             throw new WebApplicationException(Response.status(Response.Status.INTERNAL_SERVER_ERROR)
-                    .type(MediaType.TEXT_PLAIN).entity(ERROR_INSTALLING_PACKAGE + url).build());
+                    .type(MediaType.TEXT_PLAIN).entity("Error installing deployment package").build());
         }
 
         return DeploymentRequestStatus.REQUEST_RECEIVED;
