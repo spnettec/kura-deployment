@@ -65,6 +65,8 @@ import com.sun.net.httpserver.HttpsServer;
 
 class DownloadImplITTest {
 
+    private static final String DOWNLOAD_PATH = "/services/test/download";
+
     @TempDir
     Path directory;
 
@@ -101,26 +103,38 @@ class DownloadImplITTest {
     @Test
     void shouldStillRejectMismatchedHostnameWhenOnlySslManagerVerificationIsDisabled() throws Throwable {
         // JDK 21 HttpsURLConnection retains its own hostname check. Preserve that current behavior.
-        downloadFrom("Server Cert", false);
+        downloadFrom("Server Cert", false, DOWNLOAD_PATH);
         assertRejectedHostname();
     }
 
     @Test
     void shouldRejectMismatchedHostnameWithVerificationEnabled() throws Throwable {
-        downloadFrom("Server Cert", true);
+        downloadFrom("Server Cert", true, DOWNLOAD_PATH);
         assertRejectedHostname();
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void shouldDownloadFromTrustedMatchingHostname(boolean hostnameVerification) throws Throwable {
-        downloadFrom("localhost", hostnameVerification);
+        downloadFrom("localhost", hostnameVerification, DOWNLOAD_PATH);
         assertArrayEquals(this.resource.content(), Files.readAllBytes(downloadPath()), () -> notifications().stream()
                 .map(n -> String.valueOf(n.getErrorMessage())).toList().toString());
         List<KuraNotifyPayload> notifications = notifications();
         assertTrue(notifications.stream().anyMatch(n -> isStatus(n, DownloadStatus.COMPLETED)));
         assertFalse(notifications.stream().anyMatch(n -> isStatus(n, DownloadStatus.FAILED)));
         assertEquals(1, this.resource.requests());
+    }
+
+    @Test
+    void shouldReportTheHttpStatusOnceWhenTheArtifactIsMissing() throws Throwable {
+        downloadFrom("localhost", true, "/services/test/missing");
+
+        assertFalse(Files.exists(downloadPath()));
+        List<KuraNotifyPayload> notifications = notifications();
+        assertEquals(1, notifications.size());
+        assertTrue(isStatus(notifications.getFirst(), DownloadStatus.FAILED));
+        assertEquals("Download server returned HTTP 404", notifications.getFirst().getErrorMessage());
+        verify(this.callback, never()).installDownloadedFile(any(), any());
     }
 
     private void assertRejectedHostname() throws Throwable {
@@ -150,7 +164,7 @@ class DownloadImplITTest {
         return this.directory.resolve("test_0.0.0.dp");
     }
 
-    private void downloadFrom(String commonName, boolean hostnameVerification) throws Throwable {
+    private void downloadFrom(String commonName, boolean hostnameVerification, String requestPath) throws Throwable {
         TestCA ca = new TestCA(CertificateCreationOptions.builder(new X500Name("CN=Download Test CA")).build());
         KeyPair pair = TestCA.generateKeyPair();
         Certificate certificate = ca.createAndSignCertificate(
@@ -166,7 +180,7 @@ class DownloadImplITTest {
 
         this.server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
         this.server.setHttpsConfigurator(new HttpsConfigurator(context));
-        this.server.createContext("/services/test/download", this.resource);
+        this.server.createContext(DOWNLOAD_PATH, this.resource);
         this.serverExecutor = Executors.newVirtualThreadPerTaskExecutor();
         this.server.setExecutor(this.serverExecutor);
         this.server.start();
@@ -187,7 +201,7 @@ class DownloadImplITTest {
         this.sslManager.setKeystoreService(keystore, Map.of("kura.service.pid", "download-test"));
 
         DeploymentPackageDownloadOptions options = new DeploymentPackageDownloadOptions(
-                "https://localhost:" + this.server.getAddress().getPort() + "/services/test/download", "test", "0.0.0");
+                "https://localhost:" + this.server.getAddress().getPort() + requestPath, "test", "0.0.0");
         options.setJobId(123L);
         options.setClientId("download-test");
         options.setDownloadDirectory(this.directory.toString());

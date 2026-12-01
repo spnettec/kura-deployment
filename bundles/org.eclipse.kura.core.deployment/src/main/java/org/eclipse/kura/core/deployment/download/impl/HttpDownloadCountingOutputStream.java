@@ -15,10 +15,14 @@ package org.eclipse.kura.core.deployment.download.impl;
 import org.apache.commons.io.input.BoundedInputStream;
 import java.io.IOException;
 import java.net.Authenticator;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.MalformedURLException;
 import java.net.PasswordAuthentication;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLConnection;
+import java.net.UnknownHostException;
 import java.security.GeneralSecurityException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -27,13 +31,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLException;
 
 import org.apache.commons.io.IOUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.eclipse.kura.KuraConnectException;
 import org.eclipse.kura.KuraErrorCode;
 import org.eclipse.kura.KuraException;
-import org.eclipse.kura.KuraRuntimeException;
 import org.eclipse.kura.core.deployment.DownloadStatus;
 import org.eclipse.kura.core.deployment.download.DownloadCountingOutputStream;
 import org.eclipse.kura.core.deployment.download.DownloadOptions;
@@ -134,9 +138,11 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
                             HttpDownloadCountingOutputStream.this.totalBytes, DownloadStatus.COMPLETED, null);
 
                 } catch (IOException e) {
+                    String diagnostic = describeDownloadFailure(e);
                     postProgressEvent(HttpDownloadCountingOutputStream.this.options.getClientId(), getByteCount(),
-                            HttpDownloadCountingOutputStream.this.totalBytes, DownloadStatus.FAILED, e.getMessage());
-                    throw new KuraConnectException(e);
+                            HttpDownloadCountingOutputStream.this.totalBytes, DownloadStatus.FAILED, diagnostic);
+                    // JDK transport exception text can include the full source URL and is also logged by the caller.
+                    throw new KuraConnectException(diagnostic);
                 } finally {
                     if (HttpDownloadCountingOutputStream.this.is != null) {
                         try {
@@ -168,7 +174,7 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
         }
     }
 
-    private URLConnection getUrlConnection(String downloadUrlString) throws IOException, KuraConnectException {
+    private URLConnection getUrlConnection(String downloadUrlString) throws IOException {
         URL localUrl = new URL(downloadUrlString);
         URLConnection urlConnection = openConnection(localUrl);
         int connectTimeout = getConnectTimeout();
@@ -180,14 +186,24 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
         // socket factory before the first operation that connects to the server.
         testConnectionProtocol(urlConnection);
 
-        int responseCode = ((HttpURLConnection) urlConnection).getResponseCode();
+        HttpURLConnection httpConnection = (HttpURLConnection) urlConnection;
+        int responseCode;
+        try {
+            responseCode = httpConnection.getResponseCode();
+        } catch (SSLException e) {
+            throw new DownloadFailure("TLS handshake failed for " + localUrl.getHost());
+        }
+        if (responseCode >= HttpURLConnection.HTTP_BAD_REQUEST) {
+            httpConnection.disconnect();
+            throw new DownloadFailure("Download server returned HTTP " + responseCode);
+        }
         if (responseCode == HttpURLConnection.HTTP_MOVED_TEMP || responseCode == HttpURLConnection.HTTP_MOVED_PERM
                 || responseCode == HttpURLConnection.HTTP_SEE_OTHER) {
             String newLocation = urlConnection.getHeaderField("Location");
             if (StringUtils.isNotEmpty(newLocation)) {
                 return getUrlConnection(newLocation);
             } else {
-                throw new KuraRuntimeException(KuraErrorCode.INVALID_PARAMETER);
+                throw new DownloadFailure("Download redirect has no target");
             }
         }
         return urlConnection;
@@ -197,20 +213,28 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
         return localUrl.openConnection();
     }
 
-    private void testConnectionProtocol(URLConnection urlConnection) throws IOException, KuraConnectException {
+    private void testConnectionProtocol(URLConnection urlConnection) throws IOException {
         try {
             if (urlConnection instanceof HttpsURLConnection) {
                 ((HttpsURLConnection) urlConnection).setSSLSocketFactory(this.sslManagerService.getSSLSocketFactory());
             } else if (!(urlConnection instanceof HttpURLConnection)) {
-                postProgressEvent(this.options.getClientId(), getByteCount(), this.totalBytes, DownloadStatus.FAILED,
-                        "The request URL is not supported");
-                throw new KuraConnectException("Unsupported protocol!");
+                throw new DownloadFailure("The request URL is not supported");
             }
         } catch (GeneralSecurityException e) {
-            postProgressEvent(this.options.getClientId(), getByteCount(), this.totalBytes, DownloadStatus.FAILED,
-                    e.getMessage());
-            throw new KuraConnectException(e, "Unsupported protocol!");
+            throw new DownloadFailure("TLS configuration failed");
         }
+    }
+
+    private static String describeDownloadFailure(IOException failure) {
+        return switch (failure) {
+            case DownloadFailure known -> known.getMessage();
+            case MalformedURLException ignored -> "The request URL is invalid";
+            case UnknownHostException ignored -> "Download server name could not be resolved";
+            case ConnectException ignored -> "Could not connect to the download server";
+            case SocketTimeoutException ignored -> "Download connection or read timed out";
+            case SSLException ignored -> "TLS communication with the download server failed";
+            default -> "Download I/O failed";
+        };
     }
 
     private void checkDownloadSize(long size) throws IOException {
@@ -220,7 +244,16 @@ public class HttpDownloadCountingOutputStream extends GenericDownloadCountingOut
     }
 
     private void throwDownloadSizeExceeded() throws IOException {
-        throw new IOException("Download size exceeds maximum limit of " + this.maxDownloadSizeBytes + " bytes");
+        throw new DownloadFailure("Download size exceeds maximum limit of " + this.maxDownloadSizeBytes + " bytes");
+    }
+
+    private static final class DownloadFailure extends IOException {
+
+        private static final long serialVersionUID = 1L;
+
+        private DownloadFailure(String diagnostic) {
+            super(diagnostic);
+        }
     }
 
 }
