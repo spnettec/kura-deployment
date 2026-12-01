@@ -20,9 +20,12 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -43,6 +46,8 @@ import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.cloudconnection.publisher.CloudNotificationPublisher;
 import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
 import org.eclipse.kura.core.deployment.InstallStatus;
+import org.eclipse.kura.core.deployment.download.SystemUpdateExecution;
+import org.eclipse.kura.core.deployment.download.SystemUpdatePublication;
 import org.eclipse.kura.core.testutil.TestUtil;
 import org.eclipse.kura.message.KuraResponsePayload;
 import org.junit.jupiter.api.Test;
@@ -453,6 +458,43 @@ public class InstallImplTest {
         assertTrue(Files.isRegularFile(script));
         assertFalse(Files.exists(this.tempDir.resolve("persistance/old.sh_persistance")));
         verifyNoInteractions(callback);
+    }
+
+    @Test
+    public void testOnlyTheRecordedKapuaEndpointCanVerifyAnUpdate() throws IOException {
+        var callback = mock(CloudDeploymentHandlerV2.class);
+        var installer = new InstallImpl(callback, this.tempDir.toString());
+        Path verifier = Files.createFile(Path.of(installer.getVerificationDirectory(), "update.sh_verifier.sh"));
+        Path metadata = verifier.getParent().getParent().resolve("update.sh_persistance");
+        String pid = "org.eclipse.kura.cloud.publisher.CloudNotificationPublisher";
+        String legacy = "publisherpid=" + pid + "\njob.id=1234\npersistance.file.name=update.sh\n"
+                + "dp.name=update.sh\ndp.version=1.0\nclient.id=gateway\nrequester.client.id=requester\n";
+        var execution = mock(SystemUpdateExecution.class);
+        var publication = mock(SystemUpdatePublication.class);
+        var publisher = mock(CloudNotificationPublisher.class);
+        when(publication.admitVerification()).thenReturn(execution);
+        when(execution.canVerify()).thenReturn(true);
+        when(execution.jobId()).thenReturn(1234L);
+
+        try (var publications = mockStatic(SystemUpdatePublication.class)) {
+            publications.when(() -> SystemUpdatePublication.openVerifier(verifier)).thenReturn(publication);
+
+            Files.writeString(metadata, legacy);
+            installer.sendInstallConfirmations(pid, publisher);
+            installer.sendInstallConfirmations(pid, "cloud.orig", publisher);
+            verify(execution, never()).runVerifier();
+            assertEquals(legacy, Files.readString(metadata));
+
+            Files.writeString(metadata, legacy + "notification.publisher.endpoint=cloud.orig\n");
+            installer.sendInstallConfirmations(pid, "cloud.other", publisher);
+            verify(execution, never()).runVerifier();
+
+            installer.sendInstallConfirmations(pid, "cloud.orig", publisher);
+            verify(execution).runVerifier();
+            verify(callback).publishMessage(argThat(options -> "cloud.orig".equals(
+                    options.getNotificationPublisherEndpoint()) && options.getNotificationPublisher() == publisher),
+                    any(), eq(InstallImpl.RESOURCE_INSTALL));
+        }
     }
 
     @Test
