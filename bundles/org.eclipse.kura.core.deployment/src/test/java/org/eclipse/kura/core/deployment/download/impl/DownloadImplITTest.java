@@ -126,6 +126,7 @@ class DownloadImplITTest {
     private void assertRejectedHostname() throws Throwable {
         assertFalse(Files.exists(downloadPath()));
         List<KuraNotifyPayload> notifications = notifications();
+        assertEquals(1, notifications.stream().filter(n -> isStatus(n, DownloadStatus.FAILED)).count());
         assertTrue(notifications.stream().anyMatch(n -> isStatus(n, DownloadStatus.FAILED)
                 && n.getErrorMessage() != null && n.getErrorMessage().contains("localhost")),
                 () -> "Expected hostname-specific TLS failure: " + notifications.stream()

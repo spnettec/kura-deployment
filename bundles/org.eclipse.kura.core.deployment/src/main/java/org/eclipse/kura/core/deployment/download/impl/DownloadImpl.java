@@ -54,6 +54,7 @@ public class DownloadImpl implements ProgressListener {
     private final CloudDeploymentHandlerV2 callback;
     private final DeploymentPackageDownloadOptions options;
     private final List<ProgressEvent> completedTransfers = new ArrayList<>();
+    private ProgressEvent failedTransfer;
     private volatile DownloadCountingOutputStream downloadHelper;
     private SslManagerService sslManagerService;
     private boolean alreadyDownloadedFlag;
@@ -97,8 +98,10 @@ public class DownloadImpl implements ProgressListener {
         if (DownloadStatus.COMPLETED.getStatusString().equals(status)) {
             // The transport finished, but the artifact is not yet verified and published.
             this.completedTransfers.add(progress);
-        } else if (!DownloadStatus.FAILED.getStatusString().equals(status)) {
-            // The download job reports failures after the transport has cleaned up.
+        } else if (DownloadStatus.FAILED.getStatusString().equals(status)) {
+            // Keep the transport diagnosis for the job's terminal notification.
+            this.failedTransfer = progress;
+        } else {
             publishProgress(progress);
         }
     }
@@ -126,6 +129,7 @@ public class DownloadImpl implements ProgressListener {
         int downloadIndex = 0;
         boolean useExisting = this.alreadyDownloadedFlag && !this.options.isDownloadForced();
         this.completedTransfers.clear();
+        this.failedTransfer = null;
         try {
             dpFile = DownloadFileUtilities.getDpDownloadFile(this.options);
             try (SystemUpdatePublication publication = openPublication(dpFile)) {
@@ -175,7 +179,11 @@ public class DownloadImpl implements ProgressListener {
             return;
         } catch (Exception e) {
             s_logger.info("Download exception", e);
-            downloadFailedAsync(downloadIndex, null);
+            if (this.failedTransfer != null) {
+                publishProgress(this.failedTransfer);
+            } else {
+                downloadFailedAsync(downloadIndex, null);
+            }
             return;
         }
 

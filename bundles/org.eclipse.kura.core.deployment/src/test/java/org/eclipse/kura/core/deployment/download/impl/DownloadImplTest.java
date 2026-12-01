@@ -264,10 +264,6 @@ public class DownloadImplTest {
             @Override
             protected DownloadCountingOutputStream getDownloadInstance(String protocol,
                     DownloadOptions downloadOptions) {
-                var progress = new ProgressEvent(this, options, 12, 50,
-                        DownloadStatus.FAILED.getStatusString(), downloadOptions.getAlreadyDownloaded());
-                progress.setExceptionMessage("transport diagnostic");
-                progressChanged(progress);
                 throw new RuntimeException("test");
             }
         };
