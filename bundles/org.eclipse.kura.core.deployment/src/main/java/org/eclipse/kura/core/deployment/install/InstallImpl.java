@@ -26,6 +26,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.Date;
+import java.util.Objects;
 import java.util.Properties;
 
 import org.eclipse.kura.core.deployment.uninstall.DeploymentPackageUninstallOptions;
@@ -57,6 +58,7 @@ public class InstallImpl {
     private static final Logger logger = LoggerFactory.getLogger(InstallImpl.class);
 
     private static final int PROGRESS_COMPLETE = 100;
+    private static final String KAPUA_PUBLISHER_PID = "org.eclipse.kura.cloud.publisher.CloudNotificationPublisher";
 
     public static final String RESOURCE_INSTALL = "install";
 
@@ -227,6 +229,10 @@ public class InstallImpl {
                 SystemUpdateExecution execution = publication.admitExecution(path, options.getJobId());
                 execution.requireUnclaimedUpdate();
                 withoutVerifier = !execution.hasVerifier();
+                if (!withoutVerifier && isUnscopedKapuaPublisher(options.getNotificationPublisherPid(),
+                        options.getNotificationPublisherEndpoint())) {
+                    throw new IOException("SystemUpdate verification requires the originating Cloud endpoint");
+                }
                 updateInstallPersistance(shFile.getName(), options);
                 try {
                     execution.runUpdate();
@@ -304,6 +310,14 @@ public class InstallImpl {
 
     public void sendInstallConfirmations(String notificationPublisherPid,
             CloudNotificationPublisher notificationPublisher) {
+        sendInstallConfirmations(notificationPublisherPid, null, notificationPublisher);
+    }
+
+    public void sendInstallConfirmations(String notificationPublisherPid, String notificationPublisherEndpoint,
+            CloudNotificationPublisher notificationPublisher) {
+        if (notificationPublisherPid == null) {
+            return;
+        }
         File[] entries = new File(this.installVerifDir).listFiles();
         if (entries == null) {
             return;
@@ -316,7 +330,8 @@ public class InstallImpl {
                 try (SystemUpdatePublication publication = SystemUpdatePublication.openVerifier(path)) {
                     SystemUpdateExecution execution = publication.admitVerification();
                     if (execution.canVerify()) {
-                        publishAfterVerification(notificationPublisherPid, notificationPublisher, name, execution);
+                        publishAfterVerification(notificationPublisherPid, notificationPublisherEndpoint,
+                                notificationPublisher, name, execution);
                     }
                 } catch (IOException | RuntimeException e) {
                     logger.warn("SystemUpdate verifier is held for local inspection: {}", name, e);
@@ -325,8 +340,8 @@ public class InstallImpl {
         }
     }
 
-    private void publishAfterVerification(String publisherPid, CloudNotificationPublisher publisher, String name,
-            SystemUpdateExecution execution) throws IOException {
+    private void publishAfterVerification(String publisherPid, String publisherEndpoint,
+            CloudNotificationPublisher publisher, String name, SystemUpdateExecution execution) throws IOException {
         String script = name.substring(0, name.length() - SystemUpdatePublication.VERIFIER_SUFFIX.length());
         Path metadataPath = Path.of(this.installPersistanceDir).resolve(script + PERSISTANCE_SUFFIX);
         if (!DownloadFileUtilities.existsAsRegularFile(metadataPath)) {
@@ -343,6 +358,15 @@ public class InstallImpl {
         if (!publisherPid.equals(metadata.getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY))) {
             return;
         }
+        String originalEndpoint = metadata.getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_ENDPOINT_KEY);
+        if (isUnscopedKapuaPublisher(publisherPid, originalEndpoint)) {
+            logger.warn("SystemUpdate verification for job {} is held because its originating Cloud endpoint was not recorded",
+                    execution.jobId());
+            return;
+        }
+        if (!Objects.equals(originalEndpoint, publisherEndpoint)) {
+            return;
+        }
         var options = new DeploymentPackageDownloadOptions(
                 metadata.getProperty(DeploymentPackageDownloadOptions.METRIC_DP_DOWNLOAD_URI),
                 metadata.getProperty(DeploymentPackageOptions.METRIC_DP_NAME),
@@ -351,6 +375,7 @@ public class InstallImpl {
         options.setClientId(metadata.getProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID));
         options.setRequestClientId(metadata.getProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID));
         options.setNotificationPublisherPid(publisherPid);
+        options.setNotificationPublisherEndpoint(publisherEndpoint);
         options.setNotificationPublisher(publisher);
         try {
             execution.runVerifier();
@@ -359,6 +384,10 @@ public class InstallImpl {
             throw e;
         }
         installCompleteAsync(options, script);
+    }
+
+    private static boolean isUnscopedKapuaPublisher(String publisherPid, String endpoint) {
+        return KAPUA_PUBLISHER_PID.equals(publisherPid) && (endpoint == null || endpoint.isBlank());
     }
 
     private DeploymentPackage installDeploymentPackageInternal(File fileReference, CloudInstallReceipt receipt)
@@ -382,6 +411,10 @@ public class InstallImpl {
         metadata.setProperty(PERSISTANCE_FILE_NAME, fileName);
         metadata.setProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY,
                 options.getNotificationPublisherPid());
+        if (options.getNotificationPublisherEndpoint() != null) {
+            metadata.setProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_ENDPOINT_KEY,
+                    options.getNotificationPublisherEndpoint());
+        }
 
         Path directory = Path.of(this.installPersistanceDir);
         Path temporary = Files.createTempFile(directory, ".install-", ".pending");

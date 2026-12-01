@@ -87,14 +87,15 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
         @Override
         public CloudNotificationPublisher addingService(final ServiceReference<CloudNotificationPublisher> reference) {
-            CloudDeploymentHandlerV2.this.cloudNotificationPublisher = CloudDeploymentHandlerV2.this.bundleContext
-                    .getService(reference);
+            CloudNotificationPublisher publisher = CloudDeploymentHandlerV2.this.bundleContext.getService(reference);
+            if (publisher == null) {
+                return null;
+            }
             String notificationPublisherPid = (String) reference.getProperty("kura.service.pid");
-
+            String endpoint = (String) reference.getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_ENDPOINT_KEY);
             CloudDeploymentHandlerV2.this.installImplementation.sendInstallConfirmations(notificationPublisherPid,
-                    CloudDeploymentHandlerV2.this.cloudNotificationPublisher);
-
-            return CloudDeploymentHandlerV2.this.cloudNotificationPublisher;
+                    endpoint, publisher);
+            return publisher;
         }
 
         @Override
@@ -106,7 +107,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
         @Override
         public void removedService(final ServiceReference<CloudNotificationPublisher> reference,
                 final CloudNotificationPublisher service) {
-            CloudDeploymentHandlerV2.this.cloudNotificationPublisher = null;
+            CloudDeploymentHandlerV2.this.bundleContext.ungetService(reference);
         }
     }
 
@@ -169,8 +170,6 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
 
     static final String MAX_DOWNLOAD_SIZE_PROPNAME = "file.transfer.size.max";
     public static final long MAX_DOWNLOAD_SIZE_DEFAULT = 1_048_576 * 25L; // 25MB
-
-    private CloudNotificationPublisher cloudNotificationPublisher;
 
     private ServiceTrackerCustomizer<CloudNotificationPublisher, CloudNotificationPublisher> cloudPublisherTrackerCustomizer;
 
@@ -631,11 +630,7 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
             downloadImplementation.setAlreadyDownloadedFlag(alreadyDownloaded);
             downloadImplementation.setMaxDownloadSizeBytes(getFileDownloadSizeMaxBytes());
 
-            Map<String, String> requestProperties = requestContext.getContextProperties();
-            String notificationPublisherPid = requestProperties.get(NOTIFICATION_PUBLISHER_PID.name());
-
-            options.setNotificationPublisher(requestContext.getNotificationPublisher());
-            options.setNotificationPublisherPid(notificationPublisherPid);
+            setNotificationPublisher(requestContext, options);
 
             logger.info("Downloading deployment package");
 
@@ -767,6 +762,8 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
     private void setNotificationPublisher(RequestHandlerContext context, DeploymentPackageOptions options) {
         options.setNotificationPublisher(context.getNotificationPublisher());
         options.setNotificationPublisherPid(context.getContextProperties().get(NOTIFICATION_PUBLISHER_PID.name()));
+        options.setNotificationPublisherEndpoint(
+                context.getContextProperties().get(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_ENDPOINT_KEY));
     }
 
     private synchronized void reserveMaintenance(DeploymentPackageOptions options, boolean running) throws KuraException {

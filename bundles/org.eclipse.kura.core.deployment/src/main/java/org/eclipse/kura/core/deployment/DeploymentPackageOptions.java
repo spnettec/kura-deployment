@@ -27,6 +27,7 @@ public abstract class DeploymentPackageOptions {
     public static final String METRIC_JOB_ID = "job.id";
 
     public static final String NOTIFICATION_PUBLISHER_PID_KEY = "publisherpid";
+    public static final String NOTIFICATION_PUBLISHER_ENDPOINT_KEY = "notification.publisher.endpoint";
 
     private String dpName;
     private String dpVersion;
@@ -43,6 +44,7 @@ public abstract class DeploymentPackageOptions {
 
     private CloudNotificationPublisher notificationPublisher;
     private String notificationPublisherPid;
+    private String notificationPublisherEndpoint;
 
     public DeploymentPackageOptions(String dpName, String dpVersion) {
         this.dpName = dpName;
@@ -151,6 +153,14 @@ public abstract class DeploymentPackageOptions {
 
     public void setNotificationPublisherPid(String notificationPublisherPid) {
         this.notificationPublisherPid = notificationPublisherPid;
+    }
+
+    public String getNotificationPublisherEndpoint() {
+        return this.notificationPublisherEndpoint;
+    }
+
+    public void setNotificationPublisherEndpoint(String notificationPublisherEndpoint) {
+        this.notificationPublisherEndpoint = notificationPublisherEndpoint;
     }
 
 }
