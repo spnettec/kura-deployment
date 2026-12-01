@@ -93,10 +93,12 @@ public class DownloadImpl implements ProgressListener {
 
     @Override
     public void progressChanged(ProgressEvent progress) {
-        if (DownloadStatus.COMPLETED.getStatusString().equals(progress.getTransferStatus())) {
+        String status = progress.getTransferStatus();
+        if (DownloadStatus.COMPLETED.getStatusString().equals(status)) {
             // The transport finished, but the artifact is not yet verified and published.
             this.completedTransfers.add(progress);
-        } else {
+        } else if (!DownloadStatus.FAILED.getStatusString().equals(status)) {
+            // The download job reports failures after the transport has cleaned up.
             publishProgress(progress);
         }
     }
