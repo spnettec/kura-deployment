@@ -390,7 +390,12 @@ public class CloudDeploymentHandlerV2 implements ConfigurableComponent, RequestH
                 options.setClientId(this.dataTransportService.getClientId());
                 setNotificationPublisher(requestContext, options);
                 try {
-                    resPayload = installResult(options, this.installImplementation.installReceipt(options).inspect());
+                    boolean systemUpdate = Boolean.TRUE.equals(reqMessage.getPayload()
+                            .getMetric(DeploymentPackageInstallOptions.METRIC_DP_INSTALL_SYSTEM_UPDATE));
+                    Outcome outcome = systemUpdate
+                            ? this.installImplementation.inspectSystemUpdate(options, this.componentOptions.getDownloadsDirectory())
+                            : this.installImplementation.installReceipt(options).inspect();
+                    resPayload = installResult(options, outcome);
                 } catch (IOException failure) {
                     throw KuraException.internalError(failure);
                 }

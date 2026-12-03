@@ -21,6 +21,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 
+import org.eclipse.kura.core.deployment.DeploymentPackageOptions;
 import org.eclipse.kura.core.deployment.install.DeploymentPackageInstallOptions;
 import org.eclipse.kura.core.deployment.util.FileUtilities;
 
@@ -30,13 +31,16 @@ public final class DownloadFileUtilities {
     }
 
     public static File getDpDownloadFile(DeploymentPackageInstallOptions options) throws IOException {
-        boolean script = options.getSystemUpdate();
-        return resolve(options, options.getDownloadDirectory(), script ? ".sh" : ".dp", script ? "-" : "_")
-                .toFile();
+        return (options.getSystemUpdate() ? getSystemUpdateFile(options, options.getDownloadDirectory())
+                : resolve(options, options.getDownloadDirectory(), ".dp", "_")).toFile();
     }
 
     public static Path getVerifierFile(DeploymentPackageInstallOptions options, String directory) throws IOException {
         return resolve(options, directory, ".sh_verifier.sh", "-");
+    }
+
+    public static Path getSystemUpdateFile(DeploymentPackageOptions options, String directory) throws IOException {
+        return resolve(options, directory, ".sh", "-");
     }
 
     public static boolean deleteDownloadedFile(DeploymentPackageInstallOptions options) throws IOException {
@@ -54,7 +58,7 @@ public final class DownloadFileUtilities {
         }
     }
 
-    private static Path resolve(DeploymentPackageInstallOptions options, String directory, String extension,
+    private static Path resolve(DeploymentPackageOptions options, String directory, String extension,
             String separator) throws IOException {
         String name = options.getDpName();
         String version = options.getDpVersion();

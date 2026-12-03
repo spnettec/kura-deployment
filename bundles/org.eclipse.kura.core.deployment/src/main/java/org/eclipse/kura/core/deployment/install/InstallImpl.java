@@ -154,6 +154,37 @@ public class InstallImpl {
         return receipt.inspect();
     }
 
+    public Outcome inspectSystemUpdate(DeploymentPackageOptions options, String downloadDirectory) throws IOException {
+        Path script = DownloadFileUtilities.getSystemUpdateFile(options, downloadDirectory);
+        String filename = script.getFileName().toString();
+        Path path = Path.of(this.installPersistanceDir).resolve(filename + PERSISTANCE_SUFFIX);
+        if (!DownloadFileUtilities.existsAsRegularFile(script) || !DownloadFileUtilities.existsAsRegularFile(path)) {
+            return Outcome.ABSENT;
+        }
+        String publisher = options.getNotificationPublisherPid();
+        String endpoint = options.getNotificationPublisherEndpoint();
+        if (publisher == null || isUnscopedKapuaPublisher(publisher, endpoint)) {
+            return Outcome.ABSENT;
+        }
+        try (SystemUpdatePublication publication = SystemUpdatePublication.openRecorded(Path.of(this.installVerifDir),
+                filename)) {
+            Properties metadata = new Properties();
+            try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                metadata.load(input);
+            }
+            if (!filename.equals(metadata.getProperty(PERSISTANCE_FILE_NAME))
+                    || !options.getJobId().toString().equals(metadata.getProperty(DeploymentPackageOptions.METRIC_JOB_ID))
+                    || !options.getDpVersion().equals(metadata.getProperty(DeploymentPackageOptions.METRIC_DP_VERSION))
+                    || !options.getClientId().equals(metadata.getProperty(DeploymentPackageOptions.METRIC_DP_CLIENT_ID))
+                    || !options.getRequestClientId().equals(metadata.getProperty(CloudDeploymentHandlerV2.METRIC_REQUESTER_CLIENT_ID))
+                    || !publisher.equals(metadata.getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_PID_KEY))
+                    || !Objects.equals(endpoint, metadata.getProperty(DeploymentPackageOptions.NOTIFICATION_PUBLISHER_ENDPOINT_KEY))) {
+                return Outcome.ABSENT;
+            }
+            return publication.admitExecution(script, options.getJobId()).inspectResult();
+        }
+    }
+
     public void installDp(DeploymentPackageInstallOptions options, File dpFile) {
         installDpAndReport(options, dpFile);
     }

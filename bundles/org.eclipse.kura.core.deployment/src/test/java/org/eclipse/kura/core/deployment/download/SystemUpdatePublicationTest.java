@@ -16,6 +16,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Properties;
 import java.util.UUID;
 
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -34,6 +35,35 @@ class SystemUpdatePublicationTest {
         this.script = Files.createDirectory(base.resolve("downloads")).resolve("update-1.0.sh");
         this.verification = Files.createDirectory(base.resolve("verifiers"));
         this.verifier = this.verification.resolve("update-1.0.sh_verifier.sh");
+    }
+
+    @Test
+    void inspectionDoesNotCreateMissingPublicationLock() throws IOException {
+        assertThrows(IOException.class, () -> SystemUpdatePublication.openRecorded(this.verification, "update-1.0.sh"));
+        try (var files = Files.list(this.verification)) {
+            assertEquals(0, files.count());
+        }
+    }
+
+    @Test
+    void inspectionRequiresMatchingOriginalDispatchAndSuccess() throws Exception {
+        String id = UUID.randomUUID().toString();
+        String prefix = ".execution-" + id + "-";
+        String record = id + "\n1234\n";
+        var constructor = SystemUpdateExecution.class.getDeclaredConstructor(Path.class, Path.class, String.class,
+                String.class, boolean.class);
+        constructor.setAccessible(true);
+        var execution = constructor.newInstance(this.verification, this.verification, id, "1234", true);
+        assertEquals(Outcome.ABSENT, execution.inspectResult());
+        Files.writeString(this.verification.resolve(prefix + "update.sh.claim"), record);
+        assertEquals(Outcome.UNKNOWN, execution.inspectResult());
+        Files.writeString(this.verification.resolve(prefix + "update.sh.success"), record);
+        assertEquals(Outcome.UNKNOWN, execution.inspectResult());
+        Files.writeString(this.verification.resolve(prefix + "verify.sh.claim"), record);
+        Path success = Files.writeString(this.verification.resolve(prefix + "verify.sh.success"), id + "\n1235\n");
+        assertEquals(Outcome.UNKNOWN, execution.inspectResult());
+        Files.writeString(success, record);
+        assertEquals(Outcome.COMPLETED, execution.inspectResult());
     }
 
     @Test

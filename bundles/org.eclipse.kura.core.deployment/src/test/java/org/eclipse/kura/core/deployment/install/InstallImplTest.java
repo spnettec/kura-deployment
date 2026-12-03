@@ -42,6 +42,7 @@ import java.nio.file.Path;
 import java.util.Properties;
 
 import org.eclipse.kura.KuraException;
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
 import org.eclipse.kura.internal.deployment.registry.DeploymentPackageRegistry;
 import org.eclipse.kura.cloudconnection.publisher.CloudNotificationPublisher;
 import org.eclipse.kura.core.deployment.CloudDeploymentHandlerV2;
@@ -458,6 +459,48 @@ public class InstallImplTest {
         assertTrue(Files.isRegularFile(script));
         assertFalse(Files.exists(this.tempDir.resolve("persistance/old.sh_persistance")));
         verifyNoInteractions(callback);
+    }
+
+    @Test
+    public void testSystemUpdateResultRequiresTheOriginalEndpointAndJob() throws IOException {
+        var callback = mock(CloudDeploymentHandlerV2.class);
+        var installer = new InstallImpl(callback, this.tempDir.toString());
+        var script = Files.createFile(this.tempDir.resolve("update-1.0.sh")).toRealPath();
+        Path verification = Path.of(installer.getVerificationDirectory());
+        Path metadata = verification.getParent().resolve("update-1.0.sh_persistance");
+        String publisher = "org.eclipse.kura.cloud.publisher.CloudNotificationPublisher";
+        Files.writeString(metadata, "publisherpid=" + publisher + "\njob.id=1234\n"
+                + "persistance.file.name=update-1.0.sh\ndp.version=1.0\nclient.id=gateway\n"
+                + "requester.client.id=requester\nnotification.publisher.endpoint=cloud.orig\n");
+        var options = new DeploymentPackageInstallOptions("update", "1.0");
+        options.setJobId(1234L);
+        options.setClientId("gateway");
+        options.setRequestClientId("requester");
+        options.setNotificationPublisherPid(publisher);
+        var execution = mock(SystemUpdateExecution.class);
+        var publication = mock(SystemUpdatePublication.class);
+        when(publication.admitExecution(script, 1234L)).thenReturn(execution);
+        when(execution.inspectResult()).thenReturn(Outcome.COMPLETED);
+
+        try (var publications = mockStatic(SystemUpdatePublication.class)) {
+            publications.when(() -> SystemUpdatePublication.openRecorded(verification, "update-1.0.sh"))
+                    .thenReturn(publication);
+            options.setNotificationPublisherEndpoint("cloud.other");
+            assertEquals(Outcome.ABSENT, installer.inspectSystemUpdate(options, this.tempDir.toString()));
+            options.setNotificationPublisherEndpoint("cloud.orig");
+            options.setJobId(1235L);
+            assertEquals(Outcome.ABSENT, installer.inspectSystemUpdate(options, this.tempDir.toString()));
+            options.setJobId(1234L);
+            options.setRequestClientId("other");
+            assertEquals(Outcome.ABSENT, installer.inspectSystemUpdate(options, this.tempDir.toString()));
+            verifyNoInteractions(execution);
+            options.setRequestClientId("requester");
+            assertEquals(Outcome.COMPLETED, installer.inspectSystemUpdate(options, this.tempDir.toString()));
+            verify(execution).inspectResult();
+            verify(execution, never()).runUpdate();
+            verify(execution, never()).runVerifier();
+            verifyNoInteractions(callback);
+        }
     }
 
     @Test

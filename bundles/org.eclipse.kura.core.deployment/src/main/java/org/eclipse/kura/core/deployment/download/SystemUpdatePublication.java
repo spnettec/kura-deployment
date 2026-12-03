@@ -56,7 +56,7 @@ public final class SystemUpdatePublication implements AutoCloseable {
     private final FileChannel channel;
     private final FileLock lock;
 
-    private SystemUpdatePublication(Path verificationDirectory, String filename) throws IOException {
+    private SystemUpdatePublication(Path verificationDirectory, String filename, boolean createLock) throws IOException {
         Path name = Path.of(filename);
         if (name.isAbsolute() || name.getNameCount() != 1 || !name.toString().equals(filename)
                 || !filename.endsWith(".sh")) {
@@ -74,8 +74,12 @@ public final class SystemUpdatePublication implements AutoCloseable {
         FileChannel opened = null;
         try {
             DownloadFileUtilities.existsAsRegularFile(this.lockPath);
-            opened = FileChannel.open(this.lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-                    LinkOption.NOFOLLOW_LINKS);
+            if (createLock) {
+                opened = FileChannel.open(this.lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                        LinkOption.NOFOLLOW_LINKS);
+            } else {
+                opened = FileChannel.open(this.lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+            }
             this.lock = opened.tryLock();
             if (this.lock == null) {
                 throw new IOException("SystemUpdate publication is busy");
@@ -103,7 +107,12 @@ public final class SystemUpdatePublication implements AutoCloseable {
     }
 
     public static SystemUpdatePublication open(Path verificationDirectory, String filename) throws IOException {
-        return new SystemUpdatePublication(verificationDirectory, filename);
+        return new SystemUpdatePublication(verificationDirectory, filename, true);
+    }
+
+    /** Lock an existing publication for inspection without creating a slot. */
+    public static SystemUpdatePublication openRecorded(Path verificationDirectory, String filename) throws IOException {
+        return new SystemUpdatePublication(verificationDirectory, filename, false);
     }
 
     public static SystemUpdatePublication openVerifier(Path path) throws IOException {

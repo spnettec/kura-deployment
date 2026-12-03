@@ -28,6 +28,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
+import org.eclipse.kura.internal.deployment.registry.CloudDeploymentReceipt.Outcome;
+
 /** Local authority and dispatch records for a single committed SystemUpdate job. */
 public final class SystemUpdateExecution {
 
@@ -95,6 +97,22 @@ public final class SystemUpdateExecution {
 
     public boolean hasVerifier() {
         return this.verifierRequired;
+    }
+
+    public Outcome inspectResult() throws IOException {
+        if (!validRecord(UPDATE, ".claim")) {
+            return Outcome.ABSENT;
+        }
+        if (!validRecord(UPDATE, ".success")
+                || (this.verifierRequired && (!validRecord(VERIFIER, ".claim") || !validRecord(VERIFIER, ".success")))) {
+            return Outcome.UNKNOWN;
+        }
+        return Outcome.COMPLETED;
+    }
+
+    private boolean validRecord(String operation, String suffix) throws IOException {
+        Path path = marker(operation, suffix);
+        return DownloadFileUtilities.existsAsRegularFile(path) && Arrays.equals(record(), readRecord(path));
     }
 
     void requireNoDispatchRecords() throws IOException {
