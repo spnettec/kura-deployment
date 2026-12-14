@@ -433,6 +433,31 @@ public class DeploymentAgentTest {
     }
 
     @Test
+    void activationLeavesTheConfiguredRelativePackagesPathUntouched() throws Exception {
+        givenDeploymentAgent();
+        givenConfigurationFile(this.directory.resolve("dpa.properties").toString());
+        Properties settings = mock(Properties.class);
+        when(settings.getProperty("kura.packages")).thenReturn("kura/packages");
+        when(this.systemServiceMock.getProperties()).thenReturn(settings);
+
+        Path packages = Path.of("kura", "packages");
+        boolean hadParent = Files.exists(packages.getParent());
+        boolean hadPackages = Files.exists(packages);
+        try {
+            whenActivate();
+            verify(settings, times(0)).setProperty(anyString(), anyString());
+            assertTrue(Files.isDirectory(packages));
+        } finally {
+            if (!hadPackages) {
+                Files.deleteIfExists(packages);
+            }
+            if (!hadParent) {
+                Files.deleteIfExists(packages.getParent());
+            }
+        }
+    }
+
+    @Test
     public void shouldNotInstallPackageWithURLInConfFile() throws Exception {
         givenDeploymentAgent();
         givenConfigurationFile(this.directory.resolve("dpa.properties").toString());
